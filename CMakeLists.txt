@@ -57,7 +57,7 @@ if(NOT MSVC)
     target_compile_options(cat_af PRIVATE -ffunction-sections -fdata-sections)
 endif()
 
-if(CAT_AF_BUILD_TESTS OR CAT_AF_BUILD_EXAMPLES)
+if(CAT_AF_BUILD_TESTS OR CAT_AF_BUILD_EXAMPLES OR CAT_AF_BUILD_BENCH)
     enable_testing()
 endif()
 if(CAT_AF_BUILD_TESTS)

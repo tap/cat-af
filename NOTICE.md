@@ -22,15 +22,18 @@ commit it came from:
 ## Moved from catenae's `AEC` at `4a3c42d`
 
 The cancellers were written in catenae, on the branch `AEC`, and move here once: `AEC` does not
-merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 191 files
+merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 195 files
 are cat-af's own from this commit, edited by hand from here on: the seed moved 182, and the pages
 and probes (`PLAN.md`'s AF2) the C ABI's two sections and its manifest's, the two notebooks and
-their five figures.
+their five figures, and the three probes.
 
 | In cat-af | From catenae at `4a3c42d` |
 |---|---|
 | `bench/icount/canceller_main.cpp` | the same path |
 | `bench/icount/cancellers_main.cpp` | the same path |
+| `bench/probe/canceller_probe.cpp` | the same path |
+| `bench/probe/echo_probe.cpp` | the same path |
+| `bench/probe/feedback_probe.cpp` | the same path |
 | `capi/cat_af_manifest.h` | `capi/catenae_manifest.h`, its sections `CATENAE_C_ECHO` and `CATENAE_C_FEEDBACK` |
 | `capi/echo.cpp` | the same path |
 | `capi/feedback.cpp` | the same path |

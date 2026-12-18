@@ -7,6 +7,10 @@ name: Bench
 # qemu-hexagon are catenae's bench.yml's, as catedyn's are, and the workloads are built as catenae's
 # are (Release, C++17, boundary). A baseline is never typed in: it is copied from the measured-<key>
 # artifact of the run that measured it, and the run is named in bench/README.md.
+# On the five QEMU keys the job then builds cat-af's size and stack probes (bench/probe/), MinSizeRel
+# as the test legs build, measures them with catenae's scripts/ceilings.py --root . against
+# cat-af's bench/ceilings.json, and on the four Arm keys runs catenae's link-stage gate over them
+# (CTest, -L link_gate).
 on:
   push:
     branches: [main]
@@ -159,16 +163,39 @@ jobs:
           python3 "$CATENAE/scripts/icount.py" --key "$KEY" --build-dir build/bench $plugin \
             --prefix cat_af_icount_ --baselines bench/baselines.json --record "measured-$KEY.json" | tee measured.txt
 
+      - name: Build the probes (MinSizeRel)
+        if: ${{ !cancelled() && matrix.key != 'host' }}
+        run: |
+          toolchain="$(echo '${{ matrix.toolchain }}' | sed "s|CATENAE/|$CATENAE/|")"
+          cmake -S . -B build-size -DCMAKE_BUILD_TYPE=MinSizeRel $toolchain \
+            -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_EXAMPLES=OFF -DCAT_AF_BUILD_CAPI=OFF -DCAT_AF_BUILD_BENCH=ON
+          cmake --build build-size -j 4 --target $(sed -n '/^\[ceilings.probes\]/,$ s/^\([a-z_0-9]*\) = .*/cat_af_probe_\1 cat_af_stack_\1/p' workshop.toml)
+      - name: Sizes, start-up and stack, gated against bench/ceilings.json
+        if: ${{ !cancelled() && matrix.key != 'host' }}
+        run: |
+          set -o pipefail
+          python3 "$CATENAE/scripts/ceilings.py" measure --root . --key "$KEY" --build-dir build-size \
+            --record "ceilings-measured-$KEY.json" | tee ceilings.txt
+      - name: The link-stage gate
+        if: ${{ !cancelled() && matrix.key != 'host' && matrix.key != 'hexagon' }}
+        run: ctest --test-dir build-size -L link_gate --no-tests=error -V
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
           { echo "### $KEY: cat-af's rows against bench/baselines.json, catenae at $(cut -c1-12 catenae.pin)"; echo
-            echo '```'; cat measured.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            echo '```'; cat measured.txt 2>/dev/null; echo '```'
+            if [ -f ceilings.txt ]; then
+              echo; echo "### $KEY: the probes against bench/ceilings.json"; echo
+              echo '```'; cat ceilings.txt; echo '```'
+            fi; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload what was measured
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: measured-${{ matrix.key }}
-          path: measured-${{ matrix.key }}.json
+          path: |
+            measured-${{ matrix.key }}.json
+            ceilings-measured-${{ matrix.key }}.json
           if-no-files-found: ignore

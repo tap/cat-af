@@ -48,3 +48,33 @@ cat-af's first Bench run counts them on the five QEMU keys; a count that moves b
 there is a finding, and its baseline is recorded again from that run only once the cause is known.
 A key took up to 23 minutes on these rows in catenae's run, and twice that on a slow runner, so
 `bench.yml` gives a key 90.
+
+## The probes and their ceilings
+
+The size and stack probes (`bench/probe/`), `cat_af_probe_<set>` and `cat_af_stack_<set>`, are built
+MinSizeRel on the five QEMU keys and measured by catenae's `scripts/ceilings.py measure --root .`
+against `bench/ceilings.json`, as catenae's own are: each image's sections, its start-up, each call's
+stack (its static worst path and its painted high-water) and the code it reaches, every figure gated
+one-sided against its ceiling, the figure as recorded plus 3 %. They were written in catenae on `AEC`
+and move here with the stages. The sets and their calls are `workshop.toml`'s `[ceilings.probes]`:
+
+| Set | What it runs |
+|---|---|
+| `canceller` | the canceller's designer, which works in float, at 16 kHz by each core (Kalman, NLMS, and the coupled core at two references), and the stage running what it made, hop 64 by four partitions |
+| `echo` | the echo side's canceller and residual suppressor at 16 kHz as a chain, from `examples/echo_tables.h`'s tables |
+| `feedback` | the feedback side's canceller on the speech cascade under its howl guard, `examples/feedback_tables.h`'s design, in a `feedback_loop` whose forward chain is a gain, with the guard's soundcheck begun and ended |
+
+On the four Arm keys catenae's `scripts/link_gate.py` reads them too (CTest, `-L link_gate`): each
+probe links no software-double or double-libm routine, the canceller's designer included, and neither
+library nor any probe's object references an allocator. A ceiling is never typed in: it is copied from
+the `ceilings-measured-<key>.json` artifacts of the Bench run that measured it, and the run is named
+here. To measure on a key (`arm-none-eabi-gcc` and `qemu-system-arm` on `PATH`):
+
+```sh
+cmake -S . -B build-size -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE=../catenae/cmake/arm-cortex-m4-mps2.cmake \
+      -DCATENAE_M4_FPU=ON -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_EXAMPLES=OFF -DCAT_AF_BUILD_CAPI=OFF \
+      -DCAT_AF_BUILD_BENCH=ON
+cmake --build build-size
+python3 ../catenae/scripts/ceilings.py measure --root . --key m4f --build-dir build-size
+ctest --test-dir build-size -L link_gate
+```
