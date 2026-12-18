@@ -1,0 +1,287 @@
+[DOCUMENT]
+TITLE: canceller_design
+METADATA:
+  COPYRIGHT: Copyright 2026 Timothy Place
+
+[GRAMMAR]
+IMPORT_FROM_FILE: catenae.sgra
+
+[TEXT]
+STATEMENT: >>>
+What ``canceller_design`` (``include/cat_af/canceller_design.h``) promises: a canceller's numbers,
+made from a spec in physical units by a designer in the stage's own type (``src/canceller_design.cpp``),
+or checked from a table, for the Kalman core or for NLMS, and its prewhitening's numbers where it
+has one. The spec's values are MuTap's at c6ce7a7 (``NOTICE.md``). The numbers quoted are the ones
+the battery prints on the hosted Linux leg (GCC 13, glibc), ``build/tests/cat_af_tests_canceller``,
+and a claim's the ones its claims image prints there, ``build/tests/cat_af_tests_echo_claims``
+(``-DCATENAE_BUILD_CLAIMS=ON``).
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-001
+TITLE: The echo canceller's spec
+KIND: Promise
+WHEN: ``canceller_spec<S, Refs, Mics>::echo(rate)`` is read.
+THEN: >>>
+It is MuTap's ``aec_chain_preset`` at a calibration hop of 256 frames at 48 kHz: transition 0.9998,
+near-end smoothing 0.9, initial uncertainty 10 and its decay 0.5, regularization 1e-12, no transient
+floor, novelty smoothing 0.8 and floor 0.1 over a prior band of 6 to 12 ms, the narrowband guard 0.8
+with a hold of 187 in ``float`` and off in ``double``, the latch at 0.9 for 20 hops, activity at
+16, the drop rescue at 0.5 for 24 hops, a cooldown of 375, and the shadow at 0.999, 2 and 56; it
+adapts and its gradient is constrained, at ``rate``.
+<<<
+RATIONALE: >>>
+MuTap's chain is the canceller this one carries; its preset is where a reader starts.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-002
+TITLE: Rescaled to the hop
+KIND: Promise
+WHEN: ``from_spec()`` designs a Kalman core's spec at ``Hop`` frames.
+THEN: >>>
+With r the hop in seconds, ``Hop`` over the rate, over the calibration hop: the near-end smoothing
+is raised to r, and the drop rescue's hold, the cooldown, the shadow's hold and the narrowband
+hold are each ``floor(n / r)``, in ``float`` the whole number above ``n / r`` where it lies within
+64 units in its last place below it, and at least 4, 16, 6 and 8 hops; the transitions and the
+latch's hold are not rescaled, as MuTap's preset does not rescale them. Where the hop is within the
+prior band the decay and the novelty discount are the spec's, and elsewhere the decay is 1 and the
+discount off; where the guard is off its hold is 0. At the calibration hop nothing moves. In
+``double`` this is MuTap's preset, field for field, at 8 to 96 kHz and hops of 64 to 1024.
+<<<
+RATIONALE: >>>
+MuTap's preset rescales its numbers so that a time stays a time at any hop. MuTap computes in
+``double``, as the designer does in ``double``. In ``float`` r is itself a ``float``, 3.0000002 for
+a hop of 256 at 16 kHz, so ``n / r`` can fall just below the whole number ``double`` gives, and a
+count truncated a hop short; the slack takes it as that number, as the prewhitening's window takes
+its slack under its ceiling.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-003
+TITLE: What no design is made from
+KIND: Promise
+WHEN: A spec's number is a NaN or an infinity, or its rate or its calibration hop is not above 0.
+THEN: ``from_spec()`` returns ``invalid_argument``.
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-004
+TITLE: Outside MuTap's domains
+KIND: Promise
+WHEN: >>>
+A number is outside the domain MuTap's ``validated()`` holds it to (a transition or a shadow's
+transition not in (0, 1], a smoothing not in [0, 1), an initial uncertainty or a regularization
+not above 0, a decay not in (0, 1], a floor below 0, a novelty floor or a guard not in [0, 1], a
+hold of 0, a ratio below 0; by NLMS a step not in (0, 2), a relative regularization below 0, a
+freeze threshold not in [0, 1]), or a rescaled count passes 2^32 - 1.
+<<<
+THEN: ``from_spec()`` returns ``out_of_range``.
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-005
+TITLE: The discount and the guard at several references
+KIND: Promise
+WHEN: The novelty discount or the narrowband guard is asked of a canceller of more than one reference.
+THEN: >>>
+``from_spec()`` makes the numbers it makes at one reference, and ``from_table()`` takes them.
+<<<
+RATIONALE: >>>
+How the canceller reads several references is the canceller's (CAF-CANCELLER-051 and 052), chosen
+by measurement; the numbers do not depend on the count.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-006
+TITLE: A table
+KIND: Promise
+WHEN: ``from_table()`` is given numbers.
+THEN: >>>
+They are checked as ``from_spec()``'s result is: numbers that fail do not initialise a constant, and at
+run time reach ``check::table_rejected``; numbers that pass are the design, unchanged.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-007
+TITLE: In float
+KIND: Limit
+WHEN: ``from_spec()`` designs in ``float`` at 8 to 96 kHz and hops of 64 to 1024.
+THEN: >>>
+The near-end smoothing is within 10 units in the last place of MuTap's, made in ``double`` and
+rounded, and within 1 of ``pow`` over its own inputs, rounded; each count is MuTap's. NLMS's two
+smoothings are within 1 of ``pow`` over their own inputs, rounded: 0 with glibc's ``powf``. The spec's
+0.9 is a ``float`` raised to the ratio of the hops, itself a ``float`` (24.0000019 at 8 kHz and
+hop 1024), so the error grows with the ratio: a correctly rounded ``powf`` is 9 units from
+MuTap's there. glibc's ``powf`` and newlib's on the M55 round correctly; newlib's on the M4, the
+M4F and the M33 is 1 unit from ``pow`` at some geometries, which takes the M4's to 10.
+<<<
+RATIONALE: >>>
+A ``float`` design is made without one operation in ``double``, so that it links no software
+``double``. Pins are taken over designs given as tables, so no target's library moves one.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-008
+TITLE: The NLMS core's spec
+KIND: Promise
+WHEN: ``canceller_spec<S, Refs, Mics, nlms>::defaults(rate)`` is read.
+THEN: >>>
+It is MuTap's ``partitioned_fdaf`` configuration at its defaults: a step of 0.5, a regularization
+of 1e-12 and a relative one of 1e-2, no smoothing of the regressor power, the coherence smoothed by
+0.95, no step scaling, no freeze threshold and no transient gate; it adapts and its gradient is
+constrained, at ``rate``, its smoothings given at a calibration hop of 256 frames at 48 kHz.
+<<<
+RATIONALE: >>>
+MuTap's NLMS has no preset at a rate, so its defaults are given at the hop its harness runs.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-009
+TITLE: NLMS's smoothings rescaled
+KIND: Promise
+WHEN: ``from_spec()`` designs an NLMS spec at ``Hop`` frames.
+THEN: >>>
+With r the hop in seconds over the calibration hop, the regressor power's smoothing and the
+coherence's are each raised to r, and no other number moves; at the calibration hop nothing does.
+In ``double`` each is ``pow`` over r.
+<<<
+RATIONALE: >>>
+MuTap's NLMS takes its factors per hop, at whatever hop it runs; a factor per calibration hop
+keeps a time a time at any hop, as the Kalman core's preset does.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-010
+TITLE: The feedback preset
+KIND: Promise
+WHEN: >>>
+``from_spec()`` designs ``canceller_spec<S, Refs, Mics, Core, Prewhitening>::feedback(rate, hop)`` at
+48 kHz, the Kalman core behind the speech cascade and behind the warped predictor at hop 256 with
+8 partitions and at hop 64 with 16, and the NLMS core behind each.
+<<<
+THEN: >>>
+Its numbers are MuTap's ``pem_afc_preset`` field for field: the core at its defaults per hop (the
+Kalman core's A 0.9995, its near-end spectrum smoothed by 0.9, an initial uncertainty of 1 in every
+partition, no novelty discount, narrowband guard or rescue; NLMS's defaults), the calibration hop
+the hop, so that no factor is rescaled; and its prewhitening's are the policy's defaults at 48
+kHz. A stage made from it runs 128 hops of a corpus bit for bit as one made from MuTap's numbers
+as a table.
+<<<
+RATIONALE: >>>
+MuTap's preset leaves the core's factors per hop at every geometry, so the preset's calibration
+hop is the stage's hop.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-011
+TITLE: The prewhitening at a rate
+KIND: Promise
+WHEN: ``from_spec()`` designs a prewhitening at a rate and a hop.
+THEN: >>>
+The pitch search's lags are the rate over the highest and the lowest pitch, rounded half away from
+zero; the window is its seconds at the rate in hops, less 64 units in the last place of that
+count, rounded up, two hops at least; and the core's numbers do not move with the rate. The
+speech cascade's lags are 32 to 400 frames at 48 kHz, 29 to 368 at 44.1 kHz and 64 to 800 at 96
+kHz, its window 1024, 1024 and 2048 at hop 256, 2048 at hop 64 and 96 kHz and at hop 1024
+and 44.1 kHz.
+<<<
+RATIONALE: >>>
+The predictor's pitch is in hertz and its window in seconds, so the preset reaches any rate; the
+slack keeps a window given as frames over a rate, 1024 at 48 kHz, at its frames and not a hop
+more.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-012
+TITLE: The prewhitening's defaults
+KIND: Promise
+WHEN: ``prewhitening_spec<Prewhitening>::defaults()`` is read.
+THEN: >>>
+It is MuTap's predictors' at 48 kHz: order 16, or the policy's largest where it is less, a ridge of
+1e-4 and a window of 1024 frames at 48 kHz; the speech cascade's pitch from 120 to 1,500 Hz, its
+gain within 0.9 and a voicing of 0.3; the warped predictor's warping 0.5, not rescaled with the
+rate.
+<<<
+RATIONALE: >>>
+MuTap's ``lpc_predictor``, ``speech_predictor`` and ``warped_lpc_predictor`` are what the preset
+carries.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-013
+TITLE: What a prewhitening's design refuses
+KIND: Promise
+WHEN: >>>
+``from_spec()`` is given a prewhitened spec, or ``from_table()`` a prewhitened design's numbers.
+<<<
+THEN: >>>
+``from_spec()`` refuses a non-finite member, a rate, a window or a pitch of no hertz as invalid; an order
+outside 1 to the policy's, a ridge not above 0, a window past the policy's or under twice the
+longest lag, a longest lag past the policy's, a shortest not under it, a gain outside (0, 1) and a
+warping outside (-1, 1) as out of range; and a Kalman core's rescue as unsupported. ``from_table()``
+holds the numbers to the same and to whole hops of window, each field the policy does not read 0;
+a table that fails does not initialise a constant, and at run time reaches the handler as
+``check::table_rejected``.
+<<<
+RATIONALE: >>>
+The predictors' storage is the policy's, so what passes it is refused where it is designed. MuTap
+never ran a rescue on a prewhitened canceller, whose latch reads the prewhitened pair.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-014
+TITLE: The preset's identification across rates
+KIND: Limit
+WHEN: >>>
+The Kalman core behind a speech cascade with room for 96 kHz, at hop 256 and 8 partitions, made
+from the feedback preset at 44.1, 48 and 96 kHz, identifies a path of three taps in the corpus, in
+frames, over 400 hops open loop.
+<<<
+THEN: >>>
+Its misalignment is -27.21, -27.21 and -30.99 dB, as MuTap measured: the same at 44.1 and 48 kHz,
+where the window is 1024 frames and the pitch tap stays off, and lower at 96 kHz, where the window
+is 2048. The battery holds -24 dB at each and a spread under 6; its canary, at 48 kHz alone, -24.
+<<<
+RATIONALE: >>>
+The corpus is in frames and the path in hops, so only the preset's numbers move with the rate;
+the preset holds the identification there.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-015
+TITLE: A guarded design
+KIND: Promise
+WHEN: ``from_spec()`` is given a Kalman spec with a guard's spec.
+THEN: >>>
+It makes the guard at the spec's rate and the hop by the guard's ``from_spec()``, refusing what that
+refuses, and refuses a rescue with a guard as unsupported, the guard reading the shadow the rescue
+would.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-016
+TITLE: A guarded table, and the loop period
+KIND: Promise
+WHEN: >>>
+``from_table()`` is given a guarded design's numbers with its guard, or a design is given a guard or
+a loop period.
+<<<
+THEN: >>>
+The table is checked as an unguarded one is, a rescue in it failing too; a guarded design's table
+without its guard, or an unguarded one's with one, does not compile. ``with_guard()`` gives the
+design another guard and ``with_loop_period()`` the loop its guard's detector reads, in frames; an
+unguarded design's ``with_loop_period()`` is the same design.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-DESIGN-017
+TITLE: The coupled core's design
+KIND: Promise
+WHEN: ``from_spec()`` or ``from_table()`` makes a design of the ``coupled_kalman`` core.
+THEN: >>>
+Its spec and numbers are the Kalman core's types, and from the same spec or table it makes the
+Kalman core's numbers, bit for bit, refusing what the Kalman core's refuses.
+<<<
+RATIONALE: >>>
+The coupled core changes the Kalman core's update and none of its statistics, so its presets are the
+Kalman core's and a table made for one serves the other.
+<<<

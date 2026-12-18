@@ -1,0 +1,22 @@
+# Copyright 2026 Timothy Place
+#
+# What catenae's workshop reads of this tree: the names its source checks are written in
+# (catenae's workshop.toml and docs/design/breakout.md, E16). The checks are catenae's, run from a
+# checkout of it at the pin: python3 ../catenae/scripts/check_guards.py --root . and the like.
+
+[headers]
+guard_prefix = "CAT_AF_"                 # check_guards.py: CAT_AF_<PATH>_<FILE>_H,
+include_dir = "include/cat_af"           # its path taken under this directory
+umbrella = "include/cat_af/cat_af.h"     # check_umbrella.py: every header of include_dir, once
+namespace_prefix = "CAT_AF_"             # check_layout.py: CAT_AF_BEGIN_NAMESPACE and the like
+
+[public_surface]
+# check_detail.py: the code held to catenae's public surface, here the whole tree's: no
+# catenae/detail/ header, no catenae::detail name and none of catenae's namespace macros.
+dirs = ["include", "src", "tests", "examples", "bench"]
+
+[requirements]
+# check_requirements.py: cat_af's own requirements are CAF-; its tests cite catenae's too, which
+# a checkout of catenae beside this one declares (--checkout CAT=DIR names another).
+prefix = "CAF"
+cited = [{ prefix = "CAT", checkout = "../catenae" }]

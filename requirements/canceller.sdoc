@@ -1,0 +1,1264 @@
+[DOCUMENT]
+TITLE: canceller
+METADATA:
+  COPYRIGHT: Copyright 2026 Timothy Place
+
+[GRAMMAR]
+IMPORT_FROM_FILE: catenae.sgra
+
+[TEXT]
+STATEMENT: >>>
+What ``canceller`` (``include/cat_af/canceller.h``) promises: an adaptive canceller of the paths
+from its references to its microphones, a partitioned-block frequency-domain adaptive filter by
+one of two cores, the Kalman filter's, with the latch and the rescues that act on its own state,
+or NLMS's, with the IPC and the gates that control its step, behind a prewhitening of the
+residual or none, and the readings it reports. MuTap's arithmetic is carried at c6ce7a7
+(``NOTICE.md``). The numbers quoted are the ones the battery prints on the hosted Linux leg (GCC
+13, glibc), ``build/tests/cat_af_tests_canceller``; a claim's medians, over the seed sets of
+``tests/support/cancellers/rooms.h``, are the ones its claims image prints there,
+``build/tests/cat_af_tests_feedback_claims`` for the closed loop and
+``build/tests/cat_af_tests_echo_claims`` for the open one (``-DCATENAE_BUILD_CLAIMS=ON``). Where
+MuTap's comment quotes another number, its code at c6ce7a7 gives on that leg what the claim prints.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-001
+TITLE: A segmented stage
+KIND: Promise
+WHEN: A canceller of either core and of any references, microphones, hop and partitions runs a design.
+THEN: >>>
+It is a stage: ``Refs + Mics`` values a frame in, ``Refs + 2 Mics`` out; its frames gathered into
+hops of ``Hop``, up to ``Hop - 1`` behind and never ahead, each hop out whole when its last
+frame arrives; ``reset()`` makes the same state whatever its storage held; its output counts are
+what the traits say; and any division of the input into calls gives the same bits.
+<<<
+RATIONALE: >>>
+The generic harness holds every stage to these. A canceller that bursts a hop at a time is a
+stage that publishes so, not one a chain must guess about.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-002
+TITLE: The references, the residuals and the estimates
+KIND: Promise
+WHEN: A canceller runs.
+THEN: >>>
+Each frame out holds the references as they came in, then each microphone's residual, then each
+microphone's estimate; a residual is its microphone less its estimate, the same bits as that
+subtraction in the stage's type. Each microphone's filter is its own: a canceller of two
+microphones writes for each what a canceller of that microphone alone writes. A reference that is
+silent adds nothing to the filter: a canceller of two references, one silent from reset, writes
+what a canceller of the other alone writes, by the Kalman core, and by NLMS where the IPC neither
+scales the step nor holds the filter.
+<<<
+RATIONALE: >>>
+The estimate is out beside the residual so that a later stage, a suppressor, reads both without
+the canceller's state. The references go through so that a chain can carry them on.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-003
+TITLE: MuTap's lines
+KIND: Promise
+WHEN: >>>
+MuTap's fingerprint corpus, 400 hops of 256 frames, runs through a Kalman canceller given MuTap's
+numbers as a table, on catenae's own transforms: its preset at hop 256 and 48 kHz with 8 partitions, the
+same with the narrowband guard on a scene that trips it, and its preset at hop 128 and 16 kHz,
+where the novelty discount and the decay prior apply.
+<<<
+THEN: >>>
+The residual and the estimate, hop by hop, have the fingerprints MuTap's classes give
+(``tests/support/canceller_fingerprints.h``; the first is MuTap's own committed line, the other two
+printed through MuTap's classes by ``docs/sketches/cancellers/oracle/scenes.sh``): in ``float`` on
+every target, in ``double`` where its arithmetic rounds correctly (x86-64, arm64, Apple's, Hexagon).
+<<<
+RATIONALE: >>>
+The arithmetic is MuTap's, so its bits are. A 32-bit Arm core's ``double`` is libgcc's software
+subtraction, which misrounds at an exponent difference of 33, so the lines in ``double`` are pinned
+where ``double`` rounds correctly alone, the maintainer's choice.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-004
+TITLE: Latency and tail
+KIND: Promise
+WHEN: The traits of a canceller of ``Partitions`` partitions of ``Hop`` frames are read.
+THEN: >>>
+Its latency is nominally 0 with a deviation of ``Partitions Hop - 1`` frames, and it has no exact
+latency; its tail is ``(Partitions + 1) Hop - 1`` frames, exact and practical, and its residue 0:
+past that many frames after the last frame that is not zero, every residual and estimate is exactly
+0.
+<<<
+RATIONALE: >>>
+A path's taps reach ``Partitions Hop - 1`` frames back, of any phase. The tail adds a hop for
+the frames the stage waits for, and the ring then holds only zeros.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-005
+TITLE: A new design
+KIND: Promise
+WHEN: ``set_design()`` is called between calls.
+THEN: >>>
+The hop that the next call completes runs the new design, and every hop after it; the filter,
+its core's own state (the Kalman core's variance, NLMS's powers and the IPC's spectra) and the
+counters are kept.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-006
+TITLE: The readings
+KIND: Promise
+WHEN: ``reading(state)`` is read between calls.
+THEN: >>>
+It holds the hops processed since reset and, for each microphone, the last hop's explained
+ratio, its estimate's power over its microphone's (within 1e-5 of it, relative); by the Kalman
+core the uncertainty, its variance's sum over that sum at reset, the residual's and the shadow's
+smoothed powers where the shadow runs, the rescues and the latch; by NLMS the IPC and whether the
+transient gate held the hop; and the non-finite flag. What one core reports is 0, or false, by
+the other. At reset the hops are 0, the ratio 0, the uncertainty 1 by the Kalman core and 0 by
+NLMS, the IPC 0, no rescue, no latch, no transient, no flag, and every path's taps 0.
+<<<
+RATIONALE: >>>
+A host reads whether the canceller has learned its path and whether it had to start again, without
+its state's layout.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-007
+TITLE: The latch
+KIND: Promise
+WHEN: A Kalman canceller's microphone's explained ratio has been above the design's ``converge_ratio`` for ``converge_hold`` hops in a row.
+THEN: >>>
+That microphone is latched, and stays latched until reset. On MuTap's corpus with
+``canceller_spec::echo(48000)`` at hop 256 it latches at hop 99.
+<<<
+RATIONALE: >>>
+MuTap's chain latched at hop 104 reading its suppressor's ratio, on an eight-hop Hann window;
+the canceller reads its own hop, unsmoothed, so the hop it latches at moves.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-008
+TITLE: The rescues
+KIND: Promise
+WHEN: A Kalman canceller's microphone is latched, not cooling down, and its references are active.
+THEN: >>>
+The drop rescue's count rises on each hop whose explained ratio is above ``1 / rescue_drop_ratio``
+and halves on each that is not; the shadow rescue's, on each hop whose main residual power is
+above ``shadow_ratio`` times the shadow's plus the regularization, and halves on each that is not.
+At its hold either lifts each of the microphone's variances to at least its prior once, counts a
+rescue and cools down for ``rescue_cooldown`` hops. A ``rescue_drop_ratio`` of 0 turns both off.
+On G.168's path change, adapted, a rescue fires once at 48 kHz and at 16 kHz.
+<<<
+RATIONALE: >>>
+The canceller owns what acts on its own state: MuTap's chain read a later stage's statistic for
+this; here the canceller's own explained ratio carries it.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-009
+TITLE: The non-finite flag
+KIND: Promise
+WHEN: A hop's sums go non-finite, from a microphone's sample or a reference's.
+THEN: >>>
+The microphone's flag is set by that hop and stays set until reset. A canceller that adapts takes
+the sample into its filter; one that holds does not, and its next hop is finite again. By NLMS
+with a freeze threshold above 0, the sample is held out of the filter too.
+<<<
+RATIONALE: >>>
+No stage resets itself: the host reads the flag and decides.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-010
+TITLE: Holding the filter
+KIND: Promise
+WHEN: The design does not adapt, or the Kalman core's narrowband guard has counted its hold.
+THEN: >>>
+A design that does not adapt never moves the filter or its core's own state: from reset its
+estimate is 0, its residual the microphone's bits and, by the Kalman core, its uncertainty 1; by
+NLMS the IPC is held with the filter. Under the narrowband guard, once a
+reference's power has been concentrated past ``narrowband_guard`` for ``narrowband_hold`` hops in
+a row the filter holds, and a hop that is not lets it adapt again.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-011
+TITLE: A path
+KIND: Promise
+WHEN: ``path<Mic, Ref>(state, workspace, out)`` is called between calls.
+THEN: >>>
+It writes that path's ``Partitions Hop`` taps, the filter's partitions in order back to time, and
+changes nothing the stage reads. A microphone or a reference the canceller does not have, or an
+output of any other length, fails ``check::path_out_of_range`` at the boundary level.
+<<<
+RATIONALE: >>>
+It is an entry where a caller's numbers and buffers enter, so they are checked where every build
+checks a caller's buffers.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-012
+TITLE: Identification
+KIND: Limit
+WHEN: >>>
+White noise runs through a decaying path of 256 taps into a canceller of 4 partitions of 64 frames
+at MuTap's defaults, with no near end.
+<<<
+THEN: >>>
+The path's misalignment is -46.0 dB at hop 50 in either format, and at hop 600 -126.5 dB in
+``float`` and -128.6 in ``double`` (MuTap measured -46, -126 and -129). The battery holds -35 and
+-90 dB.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-013
+TITLE: A path that changes
+KIND: Limit
+WHEN: >>>
+The same scene's path is swapped for another at hop 600, with a near end 20 dB below, and the
+canceller runs on with MuTap's defaults; or with the latch and both rescues at this hop's counts.
+<<<
+THEN: >>>
+The misalignment against the new path is 2.4 dB at the swap, -3.3 dB 50 hops after, -9.1 at 100
+and -26.8 at 300, in either format, with the rescues or without (MuTap measured -27 dB at 300 in
+``double``). Neither rescue fires: the two rooms carry like power, so the explained ratio is 1.076
+at most, against the drop rescue's 2, and the shadow is ahead by 2 in 67 of the 300 hops, short of
+its hold of 224. The battery holds -15 dB at 300.
+<<<
+RATIONALE: >>>
+The core re-converges by itself on a swap that does not raise the estimate above the microphone.
+The rescues are for the swap that does, below.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-014
+TITLE: G.168's path change without the suppressor
+KIND: Limit
+WHEN: >>>
+G.168's composite source signal at -16 dBm0 runs through the cabin's path at an ERL of 6 dB for 20
+periods, then the studio's at 16 dB for 30, into ``canceller_spec::echo()``'s canceller at hop 256,
+of 8 partitions at 48 kHz and 4 at 16 kHz, and G.168's meter reads the residual.
+<<<
+THEN: >>>
+With the rescue, the loss in [1, 2] s after the change is 41.3 dB at 48 kHz and 35.9 at 16 kHz, and
+the residual in [8, 10.5] s -88.5 and -103.9 dBm0; without it 23.0 and 20.4 dB, -81.7 and -46.3
+dBm0; in either format. Both meet G.168's 20 dB of combined loss from 1 s (its Figure 12a, adapted)
+and Figure 11's -43.3 dBm0. The battery holds 38 and 33 dB, -85 and -100 dBm0, and 10 dB more loss
+with the rescue than without. It runs on the hosted legs alone.
+<<<
+RATIONALE: >>>
+This is where the canceller's own ratio must carry the rescue, and it does, within the clauses; MuTap's chain, with its suppressor, measured 46.1 and 49.2 dB in [1, 2] s.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-015
+TITLE: A flush adapts the filter
+KIND: Limit
+WHEN: A canceller that adapts is flushed.
+THEN: >>>
+The zeros of the flush are a silent microphone while the ring still holds the references, which a
+path with an echo tail does not give, and the filter adapts to them: after a canceller of 2
+partitions of 16 frames has learned a decaying path of 32 taps, a flush of its tail moves the path
+by -17.6 dB of its power, in either format. The battery holds -30 dB.
+<<<
+RATIONALE: >>>
+A host that flushes and then resumes cancels with a filter that is not the one it learned; one that
+means to resume does not flush, or holds the filter with a design that does not adapt first.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-016
+TITLE: A filter that went non-finite
+KIND: Limit
+WHEN: A canceller that adapts takes a non-finite sample.
+THEN: >>>
+Its residual is non-finite from that hop on, in every hop, until ``reset()``; after it the
+canceller writes what it wrote from reset before. By NLMS with a freeze threshold above 0, the IPC
+reads 0 from that hop until ``reset()`` instead, which holds the filter, and the residual is
+finite again from the next hop: the canceller cancels with the filter it held, and learns
+nothing more.
+<<<
+RATIONALE: >>>
+The filter takes the sample, and a non-finite tap spreads through every bin. NLMS's IPC reads the
+error's smoothed spectrum, which keeps the sample, and an IPC whose sums are not finite reads 0.
+A step scaled by the IPC alone is no hold: 0 times a non-finite error is not finite. No stage
+resets itself.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-017
+TITLE: Its geometry
+KIND: Promise
+WHEN: >>>
+``Hop`` is not a power of two from 16 to 2048, ``Partitions`` is 0, ``ShadowPartitions`` is more
+than ``Partitions``, ``Refs`` or ``Mics`` is 0, or the core is not ``kalman``, ``coupled_kalman`` or
+``nlms``.
+<<<
+THEN: The type does not compile, with a message for each.
+RATIONALE: >>>
+Every back end transforms ``2 Hop``, which each takes at those lengths.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-018
+TITLE: At q31
+KIND: Promise
+WHEN: A canceller is formed at q31.
+THEN: >>>
+The type and its stage contract compile; its ``reset()`` and its design's ``from_spec()`` do not, with
+the message that its arithmetic is float or double.
+<<<
+RATIONALE: >>>
+The contract is held for the fixed-point profile so that a chain's type can name one; its
+arithmetic is not designed.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-019
+TITLE: MuTap's NLMS lines
+KIND: Promise
+WHEN: >>>
+MuTap's fingerprint corpus runs through an NLMS canceller given MuTap's numbers as a table, on
+catenae's own transforms: its fingerprint harness's, at hop 256 with 8 partitions, MuTap's
+defaults with the IPC scaling the step, a freeze threshold of 0.1 and a transient gate of 8; and at
+hop 128 with 8 partitions, unconstrained, a step of 0.3, the regressor power and the coherence
+smoothed by 0.9, a freeze threshold of 0.05 and a transient gate of 4.
+<<<
+THEN: >>>
+The residual and the estimate, hop by hop, have the fingerprints MuTap's classes give
+(``tests/support/canceller_fingerprints.h``; the first is MuTap's own committed ``fdaf`` line, the
+second printed through MuTap's classes by ``docs/sketches/cancellers/oracle/scenes.sh``): in
+``float`` on every target, in ``double`` where its arithmetic rounds correctly (x86-64, arm64,
+Apple's, Hexagon).
+<<<
+RATIONALE: >>>
+The arithmetic is MuTap's, so its bits are; the second line runs what the first leaves at its
+defaults, the smoothed powers and the unconstrained gradient.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-020
+TITLE: The IPC and the gates
+KIND: Promise
+WHEN: An NLMS canceller adapts.
+THEN: >>>
+Each microphone's filter is held for a hop, its powers and its IPC's spectra going on, when the
+error's power in that hop is above ``transient_freeze_ratio`` times its smoothed power before it
+(the transient gate, 0 off), or when the hop's IPC is below ``ipc_freeze_threshold``. The IPC is
+the error's smoothed coherence with the references' regressors, corrected for chance, in [0, 1];
+with ``ipc_step_scaling`` the step is scaled by its square. A hop of the error 30 times its
+deviation louder is held, and the next is not; a microphone of noise independent of its reference,
+held below 0.5, leaves every tap 0.
+<<<
+RATIONALE: >>>
+The IPC says how much of the error the references still explain: near 1 while the filter is far
+from its path, near 0 once it has learned it or while a near end talks. The transient gate holds a
+hop a near end's burst dominates before the IPC's smoothing sees it.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-021
+TITLE: The IPC over several references
+KIND: Promise
+WHEN: An NLMS canceller has ``Refs`` references and ``Partitions`` partitions.
+THEN: >>>
+The IPC's chance level counts every reference's every partition: ``Refs Partitions`` over the
+smoother's effective count of hops, ``(1 + a) / (1 - a)`` times its mass, ``a`` the design's
+``ipc_smoothing``. The IPC is 0 until that mass is a half and while the chance level is a half or
+more. A silent second reference adds nothing to the filter at MuTap's defaults and lowers the IPC:
+over 60 hops of 32 frames at 3 partitions its mean is 0.1647 with one reference and 0.0442 with a
+silent second, in either format.
+<<<
+RATIONALE: >>>
+Two independent signals show about ``n / M`` of coherence over ``M`` hops of ``n`` cells; MuTap
+counted one reference's partitions, as it has one. A reference that carries nothing still counts:
+the canceller does not know which reference is silent.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-022
+TITLE: NLMS's identification
+KIND: Limit
+WHEN: >>>
+Unit-variance noise runs through a decaying path of 256 taps into an NLMS canceller of 4 partitions
+of 64 frames at MuTap's defaults, with no near end; or the same noise through a one-pole low-pass
+at 0.9; or through a single tap of 0.8 at 100 frames; or unconstrained.
+<<<
+THEN: >>>
+After 400 hops the misalignment is -210.8 dB in ``double`` and -121.0 in ``float``, the ERLE over
+the last quarter 168.4 and 121.2 dB; the coloured input's is -294.3 and -120.1 dB after 1200; the
+tap at 100 is within 1e-6 of 0.8 after 300 and the rest -158.4 and -126.1 dB below it; unconstrained,
+-22.5 dB after 400 in either format (MuTap measured about -22). The battery holds MuTap's gates:
+-100 and -55 dB, an ERLE of 100 and 55 dB, -60 and -40, 1e-3 and -60, and -15 dB.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-023
+TITLE: ``float`` tracks ``double``
+KIND: Limit
+WHEN: The same noise and path run through an NLMS canceller in each format for 300 hops.
+THEN: >>>
+The misalignments are -163.5 dB in ``double`` and -120.6 in ``float``, and the two paths are
+-120.6 dB apart. The battery holds -100, -55 and -55 dB.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-024
+TITLE: The IPC under echo and double talk
+KIND: Limit
+WHEN: >>>
+Unit-variance noise runs through a decaying room of 256 taps into an NLMS canceller of 4 partitions
+of 64 frames at MuTap's defaults, with a near end of independent noise at three times the far
+end's deviation from hop 400 of 480.
+<<<
+THEN: >>>
+The IPC's mean is 0.635 over hops 15 to 39, while the error is all echo, 0.000 over 300 to 399,
+once the filter has converged, and 0.015 from 420, under double talk (MuTap measured 0.64, 0.00 and
+0.02). The battery holds 0.5, 0.1 and 0.1.
+<<<
+RATIONALE: >>>
+Converged and in double talk the IPC reads alike, both near 0: it does not tell a learned path from
+a near end that talks over it, and the step it scales is small in both.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-025
+TITLE: The relative regularization
+KIND: Limit
+WHEN: >>>
+The same room is identified for 300 hops with the input scaled by 1e-5, 1 and 1e3 at MuTap's
+defaults, and with a fixed regularization of 1e-6 and no relative one at 1 and 1e-5.
+<<<
+THEN: >>>
+The misalignment is -163.3 dB at each scale; with the fixed regularization -165.6 dB at 1 and -7.9 at
+1e-5 (MuTap measured -163 and -8). The battery holds -60 dB at each scale and at 1, and -20 dB
+above at 1e-5.
+<<<
+RATIONALE: >>>
+A regularization that is a fraction of the mean regressor power scales with the input; a fixed one
+swamps a quiet input's power.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-026
+TITLE: The Kalman core against NLMS in noise
+KIND: Limit
+WHEN: >>>
+Unit-variance noise runs through the same room with independent noise of the echo's power added
+(0 dB SNR) into a Kalman canceller at MuTap's defaults and NLMS cancellers at steps of 0.5 and 0.1,
+4 partitions of 64 frames each, for 300 hops.
+<<<
+THEN: >>>
+The Kalman core's misalignment is -6.3 dB at hop 30 and -15.5 at 300; NLMS's at 0.5 is -5.9 and
+-5.6, at 0.1 -3.5 and -13.6 (MuTap measured -15.5 and -5.6, and its header quoted -13.7 for 0.1). The
+battery holds the Kalman core at -12 dB, 5 dB below the larger step and below the smaller, and the
+smaller 2 dB behind it at hop 30 and at -12 dB by 300.
+<<<
+RATIONALE: >>>
+A fixed step trades speed for depth in noise; the Kalman gain is each bin's own, and has both.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-027
+TITLE: An open filter drifts on independent noise
+KIND: Limit
+WHEN: >>>
+The microphone is noise independent of the reference, and an NLMS canceller of 4 partitions of 64
+frames at MuTap's defaults runs 100 hops with no freeze threshold, and with one of 0.5.
+<<<
+THEN: >>>
+Without a threshold the taps' energy is 0.228; with one they are all 0. The battery holds 1e-4 and
+1e-8.
+<<<
+RATIONALE: >>>
+NLMS steps on whatever the error correlates with by chance; the IPC's correction for chance is
+what lets a threshold tell that from a path.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-028
+TITLE: The prewhitened canceller
+KIND: Promise
+WHEN: >>>
+A canceller of either core runs behind a prewhitening policy: the plain predictor, the speech
+cascade or the warped predictor.
+<<<
+THEN: >>>
+It is a segmented stage as one without is, and cancels on the raw pair: the references pass and each
+residual is its microphone less its estimate. Each microphone fits its own model, refitted each
+hop it adapts, to the last window of its own residual, and its core adapts on its own prewhitened
+pair, so two microphones each write what one alone writes. Held, it cancels with the path it holds,
+and neither its path, its model's window nor its prewhitened ring moves. The path it learns is the
+raw pair's: three taps over two partitions of 16 frames are found to -29.12 dB in 400 hops in
+either format; the battery holds -20 dB.
+<<<
+RATIONALE: >>>
+Prewhitening takes the near end's correlation out of the update, not out of the cancellation: the
+filter is the raw path's, and only its update sees the whitened pair.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-029
+TITLE: The prewhitened lines
+KIND: Promise
+WHEN: >>>
+MuTap's fingerprint corpus runs through prewhitened cancellers given MuTap's numbers as tables, on
+catenae's own transforms: ``pem_afc`` at its defaults, the NLMS core behind the speech cascade at
+hop 256 with 8 partitions; the Kalman core behind the speech cascade there; the NLMS core with the
+IPC scaling its step behind a plain predictor of order 12, a ridge of 1e-3 and a window of 1024, at
+hop 128 with 8 partitions; and the Kalman core behind the warped predictor at hop 256.
+<<<
+THEN: >>>
+The first's residual, hop by hop, has the fingerprint ``pem_afc`` of
+``tests/support/canceller_fingerprints.h``, catenae's own since the pitch search went by transform:
+until then it was MuTap's own committed ``pem_afc`` line, which that header's comment keeps. The
+others' residual and estimate have the fingerprints MuTap's classes give (printed by
+``docs/sketches/cancellers/oracle/scenes.sh``): in ``float`` on every target, in ``double`` where its
+arithmetic rounds correctly (x86-64, arm64, Apple's, Hexagon).
+<<<
+RATIONALE: >>>
+The arithmetic is MuTap's, the predictors' included, but for the pitch search's, whose cross terms
+by transform differ from MuTap's direct sums in their last bits and a voiced window's gain with them
+(``docs/design/cancellers.md`` 10.1); the speech cascade voices no window of the corpus, so the
+second line is still MuTap's. MuTap's committed line hashes its residual alone.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-030
+TITLE: The loop's limit
+KIND: Limit
+WHEN: >>>
+The closed loop of ``tests/support/cancellers/closed_loop.h`` runs with no canceller over synthetic
+room 5 through the loudspeaker's band, at hop 64 and a forward delay of 128 frames, its gain
+bisected to 0.05 dB on 400 hops of white noise, in each seed set.
+<<<
+THEN: >>>
+The phase-exact limit is +0.53 dB over the magnitude's bound, -20 log10 max|F|; the measured limit is
+a median of +0.79 dB over the bound (+0.79 to +0.84) and +0.26 over the exact limit, as MuTap
+measured. The loop is stable 3 dB under the exact limit and howls 3 dB over it in every set, in
+either format. The battery holds the first median within 3 dB, the second from 0 to 1, and the
+margins in every set; its canary, on the raw room, the margins about the bound at seed 1.
+<<<
+RATIONALE: >>>
+The magnitude's bound ignores the loop's phase; the exact limit reads it, and a probe of 400 hops
+reads a loop that grows slowly as stable, which is the slack over it.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-031
+TITLE: Without prewhitening on a white near end
+KIND: Limit
+WHEN: >>>
+The NLMS canceller of 4 partitions of 64 frames, no prewhitening and no relative regularization,
+converges 600 hops in the loop 6 dB under its bound on a white near end and is probed 400 hops,
+in each seed set.
+<<<
+THEN: >>>
+It adds a median of +7.95 dB of stable gain (+4.19 to +11.13), in either format, as MuTap measured.
+The battery holds 3 dB; its canary, on the raw room at set 0, +7.66.
+<<<
+RATIONALE: >>>
+A white near end is uncorrelated with the delayed loudspeaker, so the estimate the loop gives is
+unbiased.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-032
+TITLE: Without prewhitening on a tonal near end
+KIND: Limit
+WHEN: >>>
+The same canceller converges 600 hops on a tonal near end and is probed 600, in each seed set, its
+relative regularization 0 and then MuTap's 1e-2.
+<<<
+THEN: >>>
+At 0 its stable gain is -15.00 dB, the probe's floor, in every set, and its path's misalignment a
+median of +14.15 dB in ``float`` and +16.18 in ``double``. At 1e-2 set 0 rises to -3.44 dB and set 4
+to -12.50, the others stay at the floor, the median does not move, and every set stays under the
+bound. The battery holds the misalignment over 0 and the gain under -1 dB; with the regularization,
+no set lower, one at least 1 dB higher and every one under 0. Its canary, at set 0: +12.15 and +17.57
+dB and the floor.
+<<<
+RATIONALE: >>>
+A tonal near end correlates with the loudspeaker through the loop, so the update learns the near
+end's model and not the path: the baseline the prewhitening is for. MuTap's comment quotes the
+regularization taking a scene it does not name from -12 dB to -3.5; on this scene it lifts two sets
+of five, and the median stays at the floor.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-033
+TITLE: Prewhitened on a tonal near end
+KIND: Limit
+WHEN: >>>
+MuTap's ``pem_afc`` at its defaults, the NLMS core behind the speech cascade, converges 1500 hops
+in the same loop on the tonal near end and is probed 400, in each seed set; and at a fixed gain the
+same canceller and the one without prewhitening converge on seeds 2, 12, 22, 32 and 42.
+<<<
+THEN: >>>
+It is stable 3 dB under the bound and 1 dB over it in every set, in either format, and adds a median
+of +6.50 dB in ``float`` (+4.19 to +8.52) and +7.95 in ``double`` (+3.90 to +9.68). Its path's
+misalignment is a median of +6.72 dB against +12.28 without prewhitening. The battery holds four
+sets stable at each gain and 3 dB of gain; the misalignment under 11 dB and 3 under the other's. Its
+canary, at set 0: +4.19 and +7.95 dB, stable at both.
+<<<
+RATIONALE: >>>
+Prewhitening each side of the update by the near end's model removes the correlation the loop gives
+it, Gil-Cacho and others' prediction-error method.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-034
+TITLE: Prewhitened on speech and on white noise
+KIND: Limit
+WHEN: >>>
+The same canceller runs the same protocol on speech's envelope, on voiced speech of period 160 and
+on a white near end, in each seed set.
+<<<
+THEN: >>>
+It adds medians of +10.55 dB on speech's envelope (+4.19 to +15.75), +3.32 on voiced speech (+0.14
+to +4.48), stable 3 dB under the bound in every set, and +10.26 on white noise (+7.95 to +10.26). The
+battery holds 4, 0.5 with four sets stable, and 5.
+<<<
+RATIONALE: >>>
+The short-term model whitens speech's envelope and the long-term predictor its pitch; on a near end
+already white prewhitening costs nothing.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-035
+TITLE: The warped predictor on music
+KIND: Limit
+WHEN: >>>
+The NLMS core behind the warped predictor, its step scaled by the IPC, converges 1500 hops on a low
+chord and is probed 600 from the bound less 15 dB, in each seed set of rooms 5 to 9; the same on
+speech's envelope in room 5; and the same without the IPC's scaling on the chord.
+<<<
+THEN: >>>
+Its medians on the chord are +8.13, +8.44, +7.19, +9.38 and +9.06 dB, the lowest set +4.38, and on
+speech's envelope +17.81 (+17.19 to +20.94), as MuTap measured. Without the IPC's scaling 2 of the 25
+sets howl at the probe's floor, 15 dB under the bound. The battery holds 4 dB in each room, 10 on
+speech's envelope, and one set at the floor at least.
+<<<
+RATIONALE: >>>
+A chord's low partials defeat both the pitch tap and a plain model of moderate order; a warped one
+resolves them. Without the IPC's step scaling the warped canceller runs away in some rooms, which
+MuTap's comment quotes as about one in five.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-036
+TITLE: Prewhitening and the IPC in the loop
+KIND: Limit
+WHEN: >>>
+The NLMS canceller without prewhitening and ``pem_afc`` run 600 hops of the tonal loop 6 dB under
+its bound, in each seed set, the IPC averaged over hops 100 to 599.
+<<<
+THEN: >>>
+The medians are 0.82 without prewhitening and 0.06 with it (MuTap measured 0.82 and 0.08). The
+battery holds 0.55, 0.25 and a gap of 0.3.
+<<<
+RATIONALE: >>>
+The IPC estimates the pseudo-correlation between the loop's signal and the near end that biases
+the update: high on the raw pair, low on the prewhitened one.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-037
+TITLE: A burst in the loop
+KIND: Limit
+WHEN: >>>
+``pem_afc`` runs 1700 hops of the tonal loop 6 dB under its bound, the near end raised 20 dB over
+hops 1500 to 1549, at its defaults and with its step scaled by the IPC and a transient gate of 4,
+in each seed set; the worst hop over the burst and the 100 hops after it read.
+<<<
+THEN: >>>
+Ungated the worst hop's RMS is a median of 34,775 in ``float`` and 39,745 in ``double``; gated 65.18
+and 60.59, the path moved by 0.90 and 1.23 dB, the gated loop under 1000 in 5 of 5 sets. The battery
+holds the ungated over 3000, the gated under 1000 and a tenth of the ungated, the move under 4 dB
+and every set contained. Its canary, on the raw room at set 0: 68,329 and 65,886 ungated, 29.85 and
+25.02 gated.
+<<<
+RATIONALE: >>>
+A burst of the near end through the loop kicks an ungated update into howling; the IPC's scaling
+and the gate hold it while the burst lasts.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-038
+TITLE: The Kalman core in the loop
+KIND: Limit
+WHEN: >>>
+The Kalman core at MuTap's defaults behind the speech cascade, with no adaptation control, runs the
+prewhitened protocol from the bound less 15 dB on the tonal near end, in either format, and on
+speech's envelope, in each seed set.
+<<<
+THEN: >>>
+It adds medians of +6.25 dB in ``float`` (+3.44 to +8.44) and +7.19 in ``double`` (+5.00 to +11.56) on
+the tonal near end, and +21.56 on speech's envelope (+20.31 to +24.38), near the probe's ceiling of
++25. The battery holds 3 and 15 dB; its canary, at set 0, +6.25 and +11.56 against 2.
+<<<
+RATIONALE: >>>
+The Kalman gain is each bin's own, from its own uncertainty and the near end's spectrum, and needs
+no gate.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-039
+TITLE: The Kalman core on music
+KIND: Limit
+WHEN: >>>
+The Kalman core behind the warped predictor, with no adaptation control, runs the same on the chord
+in rooms 5 to 9, and behind the speech cascade in room 9, in each seed set.
+<<<
+THEN: >>>
+Its medians are +11.56, +13.44, +14.69, +12.50 and +10.63 dB, the lowest set +9.38, and +11.25 behind
+the speech cascade, as MuTap measured. The battery holds 6 dB in each room and 5 behind the cascade.
+<<<
+RATIONALE: >>>
+Where the NLMS core needs the IPC's scaling behind the warped predictor, the Kalman core needs
+nothing.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-040
+TITLE: A burst against the Kalman core
+KIND: Limit
+WHEN: >>>
+The Kalman core behind the speech cascade runs 2100 hops of the tonal loop 6 dB under its bound,
+the near end raised 20 dB over hops 1500 to 1549, with no transient floor and with a floor of 8, in
+each seed set; and the prewhitened protocol on the tonal near end with each.
+<<<
+THEN: >>>
+Ungated the loop is quiet again, the worst of its last 100 hops a median RMS of 0.45 (0.41 to
+4.20), its path moved by a median of 2.37 dB (0.70 to 8.70) from the hop before the burst to 150
+after; with the floor the worst hop over the burst is 11.34 (9.32 to 20.24) and the last 100 hops
+0.36. The floor costs 6.25 dB of stable gain on the tonal near end, +7.19 to +0.94. The battery holds
+100, 4 dB, 1000 and 100, and a cost over 2 dB.
+<<<
+RATIONALE: >>>
+The Kalman core survives a burst ungated; the floor contains it, and cannot tell a burst from the
+loop ringing up, so it holds the re-convergence that buys stable gain. MuTap's README quotes an
+excursion of about 2 dB and its header a cost of about 2 to 6, neither measured by a test.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-041
+TITLE: The loop's paths
+KIND: Limit
+WHEN: >>>
+The loudspeaker's band is read on the unit circle; the three modelled rooms of
+``tests/fixtures/rooms/`` are read; and each room's first 1024 taps at unit energy, through the band,
+close the loop around the Kalman core and the NLMS core behind the speech cascade, 16 partitions of
+64 frames, converged 3000 hops on speech's envelope and probed 600, in each seed set.
+<<<
+THEN: >>>
+The band is at half power at 80 Hz and 16 kHz, flat at 1 kHz, under -23 dB at 20 Hz and under -9 at
+22 kHz. Each room is 4096 taps at unit energy, its direct sound in its first 64. The Kalman core adds
+medians of +18.12 dB on the studio and +19.38 on the rehearsal room and the hall, the NLMS core
++11.25 on the studio (+9.69 to +11.88), as MuTap measured. The battery holds 1e-6 dB at the corners,
+0.01 at 1 kHz, 1e-3 of energy, 14 dB and 6; its canary, the studio at set 0, +18.75 against 14.
+<<<
+RATIONALE: >>>
+A loudspeaker cannot drive a loop where a raw room puts its limit, at a few hertz, so every loop runs
+through the band; a modelled room has the early reflections a synthetic one lacks.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-042
+TITLE: Double talk, open loop
+KIND: Limit
+WHEN: >>>
+On the studio's first 1024 taps, open loop, hop 64 and 16 partitions, a canceller converges 1500
+hops of speech's envelope, runs 600 of double talk with a near end at the far end's level and 600
+more alone, at seeds 2, 12 and 22: without prewhitening and no relative regularization, ``pem_afc``,
+and the Kalman core behind the speech cascade; and the Kalman core at seed 2 on synthetic rooms 5
+and 9 and on the studio.
+<<<
+THEN: >>>
+After double talk the path's misalignment is a median of +3.43 dB without prewhitening, -8.55 with
+it and -13.31 on the Kalman core, whose suppression of the true echo is 13.37 dB against 6.06. On the
+three rooms the Kalman core suppresses 14.65, 16.05 and 14.10 dB, its misalignment -13.70, -14.46 and
+-14.00 after and -24.09, -21.12 and -19.20 recovered. These are MuTap's. The battery holds -1, -5 and
+-10 dB, 10 dB and 3 over the other's; on the rooms 10, -10 and -15.
+<<<
+RATIONALE: >>>
+Double talk kicks an unprotected update past useless; prewhitening keeps it, and the Kalman core
+barely moves, with no adaptation control.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-043
+TITLE: Single talk, open loop
+KIND: Limit
+WHEN: >>>
+On the studio, open loop, the canceller without prewhitening and ``pem_afc`` converge 1500 hops of
+speech's envelope at seed 2; and ``pem_afc`` and the Kalman core behind the speech cascade 1500 hops
+of white noise, in either format; the ERLE read over the last 400 hops.
+<<<
+THEN: >>>
+On speech's envelope the canceller without prewhitening reaches an ERLE of 44.33 dB and a
+misalignment of -2.61, ``pem_afc`` 19.97 and -20.38, as MuTap measured. On white noise ``pem_afc``
+reaches 25.72 dB and -26.06 in ``float``, 25.74 and -24.83 in ``double``; the Kalman core 19.05 and
+-21.17, 19.26 and -21.70. The battery holds the first ERLE 10 dB ahead and ``pem_afc``'s misalignment
+12 dB under; on white noise 20 and -20 dB, 14 and -16.
+<<<
+RATIONALE: >>>
+An update on a coloured far end converges where the far end has energy, deep in ERLE and shallow in
+misalignment; a whitened update converges uniformly.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-044
+TITLE: The gated NLMS core through double talk
+KIND: Limit
+WHEN: >>>
+The NLMS core at MuTap's defaults, its step scaled by the IPC and a transient gate of 4, without
+prewhitening, runs the double-talk protocol on the studio at seed 2.
+<<<
+THEN: >>>
+Its ERLE converging is 39.83 dB, its misalignment moves by +0.10 dB through double talk and its
+suppression there is 16.17 dB, as MuTap measured. The battery holds 33 dB, a move within 1.5 and 12.
+<<<
+RATIONALE: >>>
+The IPC's scaling and the gate are the classical answer to double talk: the filter stays where it
+was.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-045
+TITLE: Music in double talk
+KIND: Limit
+WHEN: >>>
+The Kalman core behind the speech cascade and behind the warped predictor runs the double-talk
+protocol with a chord for the near end, on synthetic room 9 and on the studio, at seeds 2, 12 and 22.
+<<<
+THEN: >>>
+The warped predictor suppresses medians of 19.57 dB on room 9 and 17.33 on the studio against the
+speech cascade's 16.69 and 15.15, as MuTap measured, ahead in each of the six rooms and seeds, its
+misalignment after double talk -9.01 and -9.80. The battery holds each pair, 0.5 dB on the medians,
+15 dB and -5.
+<<<
+RATIONALE: >>>
+A chord's low partials need the warped model's resolution at the low end, in the open loop as in the
+closed one.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-046
+TITLE: A howl guard
+KIND: Promise
+WHEN: A canceller of the ``kalman`` core with a shadow holds a ``howl_guard`` as its ``Guard``.
+THEN: >>>
+Each hop, after every microphone's cancellation, each microphone's residual goes through its
+detector with its A' and D, the guard updates, and each residual is scaled by its microphone's gains;
+the references and estimates are the unguarded canceller's, bit for bit, and each residual is the
+unguarded one's times its gain. A guard with the NLMS or the coupled core (CAF-CANCELLER-061),
+without a shadow, or of another count of microphones than the canceller's does not compile.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-047
+TITLE: The guard's shadow and its ratio
+KIND: Promise
+WHEN: A guarded canceller adapts.
+THEN: >>>
+Each hop its core adapts, each microphone's shadow, MuTap's core at its defaults over the shadow's
+partitions with the spec's shadow transition, adapts on the pair the core adapts on, and never
+touches the main filter. D is the main residual's mean square smoothed over the guard's shadow time,
+over the shadow's: 1 where both are below 1e-30. A' is the variance's sum over its sum at reset,
+exactly 1 at reset.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-048
+TITLE: The guard's events and readings
+KIND: Promise
+WHEN: A guarded canceller's events are applied between calls, or its reading taken.
+THEN: >>>
+``clear``, ``begin_soundcheck`` and ``end_soundcheck`` are the guard's, acting from the next hop,
+each the same bits however the calls are split around it. Each microphone's reading carries its
+guard's, the canceller's reading the attribution's fallbacks and whether a soundcheck samples, and
+``bus_gain()`` the last hop's bus gain; without a guard, none.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-049
+TITLE: A guarded canceller's size
+KIND: Promise
+WHEN: A canceller holds a guard.
+THEN: >>>
+Its design holds the guard's policy, each microphone's thresholds and the detector's numbers, so a
+soundcheck's thresholds are written back by ``set_design()``, and the canceller is exempt from the
+limit of 512 bytes on a configuration as a holder is. Without a guard it is held to it.
+<<<
+RATIONALE: >>>
+On x86-64 the speech-prewhitened design with the library's detector is 544 bytes at one microphone
+and 680 at eight in ``double``, 308 and 392 in ``float`` (with MuTap's carried, 328 and 408); the
+maintainer chose to exempt it, keeping the thresholds in the design.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-050
+TITLE: Its A' on a held note
+KIND: Limit
+WHEN: >>>
+A guarded canceller, its guard ducking by 0 dB, runs MuTap's convergence scenes in its first phase's
+loop at the bound less 6 dB, in the studio and the cabin, over MuTap's seeds 1 to 3: a cold start on
+the voiced near end with the backing track, a held note, and a walk that swaps the path at 4 s.
+<<<
+THEN: >>>
+The median time A' first falls below -20 dB is within 1 s, each seed's at 0.557 to 0.580 s in the
+studio and 0.433 to 0.461 s in the cabin, MuTap's to the millisecond in both formats but at the first
+seed in the studio in ``float``, 0.580 s where MuTap's is 0.572. On the held note A' stays above
+-20 dB on every seed for 3 s, its lowest -11.31 to -11.93 dB, within 0.72 dB of MuTap's. The hop
+median of D stays below -0.5 dB from 2 s to the swap, at most -1.097 and -1.595 dB in ``float``
+(MuTap's -1.021 and -1.693) and -1.105 and -1.742 dB in ``double``, MuTap's, and rises past it within
+32 hops of the swap: 12 and 10 hops in ``float``, 12 and 9 in ``double``.
+<<<
+RATIONALE: >>>
+A' and D are what the guard reads: a held note must not pass for convergence, and a moved path must
+show in D before the guard trusts the old one. With a duck of 0 dB the guard's gains are exactly 1,
+so the loop is MuTap's and the figures are the statistics' alone.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-051
+TITLE: Each reference's novelty discount
+KIND: Promise
+WHEN: A canceller of the ``kalman`` core of more than one reference runs the novelty discount.
+THEN: >>>
+Each reference's discount is of its own newest and previous spectra, smoothed in its own slots, and
+scales the downdate of its own partitions alone; at one reference it is MuTap's. A silent reference
+leaves the canceller over the others what it is without it, bit for bit.
+<<<
+RATIONALE: >>>
+The discount asks whether a partition's input is new since the hop before, and a partition's input
+is its own reference's. Reference 0's discount for every reference, the other rule measured
+(``docs/sketches/cancellers/feeds/``), moved a path's identification by 3.4 dB with the order of the
+references (CAF-CANCELLER-054).
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-052
+TITLE: The narrowband guard over several references
+KIND: Promise
+WHEN: A Kalman canceller of more than one reference runs the narrowband guard.
+THEN: >>>
+The guard's concentration is of the references' power summed bin by bin, reference 0's first, and
+while it holds, adaptation holds for every reference; at one reference it is MuTap's expression. A
+silent reference leaves the canceller over the others what it is without it, bit for bit.
+<<<
+RATIONALE: >>>
+The diagonal update takes the references' partitions as more partitions of one filter, so the
+excitation the guard asks about is theirs together, whose power in a bin is the sum. Of the two
+other rules measured (``docs/sketches/cancellers/feeds/``), reference 0's guard sees no change on
+another reference (CAF-CANCELLER-053), and a guard of each reference's own, holding its partitions
+while the others adapt on the residual they share, left 17 to 22 dB of suppression over the last
+15 s with the note on reference 0, and 35 falling to 22 with it on reference 1, where the summed
+guard holds 35 to 36 and 30 to 31.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-053
+TITLE: The guard over two far ends
+KIND: Limit
+WHEN: >>>
+The echo preset in ``float`` at 16 kHz, a hop of 128 frames and eight partitions, of two references
+and one microphone, the paths 960 taps, runs 30 s of the sketch's far ends: a held note on one
+reference and speech on the other, in either order; and one talker's held note through two far-room
+paths of 96 taps, the talker moving at 15 s (``canceller_references``).
+<<<
+THEN: >>>
+Speech's path ends at -13.1 dB of misalignment with the note on reference 0 and -13.4 dB with it on
+reference 1, the note's path at +0.1 and -0.1 dB, and the suppression over the last 15 s is at least
+35 and 30 dB. The moving talker's suppression is 15 dB in the half second after the move and at
+least 40 dB from the next.
+<<<
+RATIONALE: >>>
+The guard holds both references while a note plays on either, the same whichever carries it; it
+costs speech's path, which reaches -30.8 and -33.0 dB without the two statistics. Under reference
+0's guard speech's path depended on the order, -13.4 and -32.7 dB, and the moving talker's
+suppression stayed at 3 to 4 dB for the 15 s left, reference 0's path not having moved.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-054
+TITLE: Each reference's discount, measured
+KIND: Limit
+WHEN: >>>
+The same canceller, the discount on and the guard off, runs the held note and speech in either
+order.
+<<<
+THEN: >>>
+Speech's path ends at -30.2 dB of misalignment with the note on reference 0 and -30.8 dB with it on
+reference 1, 0.6 dB apart.
+<<<
+RATIONALE: >>>
+Reference 0's discount for both references left -29.3 and -32.7 dB, 3.4 dB apart.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-055
+TITLE: A stereo far end without decorrelation
+KIND: Limit
+WHEN: >>>
+The same canceller, the echo preset, runs one talker's speech or white noise through two far-room
+paths, the talker moving at 15 s.
+<<<
+THEN: >>>
+The echo paths end at -4.0 and -6.4 dB of misalignment on speech and -3.2 and -5.1 dB on white noise.
+Speech's suppression, 48 dB before the move, is 11 dB in the half second after it, 46 by 5 s and 48
+by 6.5 s; white noise's, 55 to 57 dB before, is 9 after and 55 by 10 s.
+<<<
+RATIONALE: >>>
+One talker's references are correlated, so the paths are not unique (Sondhi, Morgan and Hall, IEEE
+Signal Processing Letters 2(8), 1995): the canceller cancels the echo of the talker where the talker
+stands and learns again when the talker moves. It is what decorrelating a stereo far end would
+address.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-056
+TITLE: The notch at a hop of 8 ms
+KIND: Limit
+WHEN: >>>
+The Kalman canceller alone at its echo preset, in double at 16 kHz, hop 128 over the cabin's 1024
+taps, runs 12 periods of the CSS at -16 dBm0 from reset; or the same with the novelty discount off
+and no decay of the prior.
+<<<
+THEN: >>>
+Its echo return loss is 15.67 dB by 0.6 s and 48.33 by 3 s, at least 12 and 40; without the
+discount and the decay it is 8.76 by 0.6 s, at most 15.
+<<<
+RATIONALE: >>>
+The CSS's voiced segment is a comb of 329 Hz that a segment of 8 ms resolves; the diagonal core
+spreads its rank-deficient solution across the partitions and its noise tracker absorbs the echo.
+The preset's discount and decay, on only for a hop of 6 to 12 ms, close the notch.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-057
+TITLE: G.168's convergence without the NLP
+KIND: Limit
+WHEN: >>>
+The Kalman canceller alone at the ITU chain's preset, in float or double, converges from reset on 33
+periods of the CSS at -16 dBm0 on the cabin at an ERL of 6 dB.
+<<<
+THEN: >>>
+Its combined loss is at least 12 dB to 50 ms and 20 dB from 1 to 10 s, and its residual from 10 to
+11.2 s is -75.21 dBm0 at 48 kHz and -86.79 in float and -86.81 in double at 16, at most -49.3, 6 dB
+under Figure 11's line.
+<<<
+RATIONALE: >>>
+G.168's test 2B, the canceller without the suppressor. MuTap's canceller, built here, measures -75.21
+and -86.80 in float and -75.21 and -86.81 in double. The float figure at 16 kHz is the float design's
+own, whose rescaled numbers there are not all MuTap's: given MuTap's, with the CSS converted whole, it
+is -86.80 (the cancellers' design, 12.7).
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-058
+TITLE: G.168's divergence in double talk
+KIND: Limit
+WHEN: >>>
+The Kalman canceller alone at the ITU chain's preset, in float or double, converged on 20 periods of
+the CSS at -16 dBm0 on the cabin, runs 12 periods with the near end's CSS at the far end's level and
+then 9 of single talk.
+<<<
+THEN: >>>
+Its residual from 1 to 2 s after the double talk is -62.60 dBm0 at 48 kHz and -60.45 in float and
+-60.29 in double at 16, at most -38.3, 5 dB over Figure 11's line.
+<<<
+RATIONALE: >>>
+G.168's test 3B, the harsh case, at its target. MuTap's canceller, built here, has no rescue and
+measures -62.60 and -67.00. This one's rescue reads its own ratio and at 16 kHz lifts once in the
+double talk and once after it, as MuTap's chain does on the same scene, and the residual stands 6.6
+dB higher.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-059
+TITLE: No rescue where nothing changes
+KIND: Limit
+WHEN: >>>
+The ITU chain, or its canceller alone, at 48 or 16 kHz in float or double, runs P.1110's AM-FM double
+talk at -1.7 and -25.7 dBPa, its send activation, hangover, noise fluctuation, comfort noise, noise
+pumping and convergence in noise, or G.168's convergence in noise, low near end and comfort noise's
+tracking.
+<<<
+THEN: >>>
+The canceller's rescues lift nothing.
+<<<
+RATIONALE: >>>
+MuTap's claim that its shadow comparator fires on none of the loud and quiet AM-FM and
+noise-pumping batteries at either rate, carried to every row whose path does not change. In the
+CSS's double talk at 16 kHz (G.168's 3B and 3C and the transfer function's row) a rescue does lift,
+once or twice a period, where MuTap's chain lifts on the same scenes
+(``docs/sketches/cancellers/oracle/rescue_fires.sh``); those rows print their counts, as do G.168's
+rows whose path changes and its tone's, where MuTap's chain fires as often
+(``docs/sketches/cancellers/oracle/itu_rows.sh``).
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-060
+TITLE: The coupled core
+KIND: Promise
+WHEN: A canceller's core is ``coupled_kalman``.
+THEN: >>>
+Its spec, numbers, presets and designer are the Kalman core's. At one reference it is the Kalman
+core, its state the same size and its output the same bits. At two, its state holds, for each
+microphone's partition and bin, the covariance between the two references' filter values, in the
+member where a Kalman state holds one value and an NLMS state its cross-spectra, and each hop it
+updates the two references together: each covariance predicted by the transition's square, its terms
+added to the innovation's power, to each reference's gain and to the downdate, and the whole bin's
+downdate scaled by the least of the two references' novelty discounts there, 1 where neither has
+one. Over a reference silent since reset it is the Kalman core over the other, bit for bit, with the
+discount and the narrowband guard on or off and the silent reference first or second. A Kalman or
+NLMS state is the size it was.
+<<<
+RATIONALE: >>>
+The Kalman core takes two references' partitions as more partitions of one filter and ignores what
+one reference's filter says about the other's; two correlated references, a stereo far end's, leave
+their paths unidentified in that diagonal form. The coupled form is Kalman's covariance between the
+references in each bin and partition, as Zhu et al. write the frequency-domain filter for several
+channels (``docs/design/joint_update.md``, sections 2 and 3). With a covariance of 0 each line is
+the Kalman core's, and the library forms each reference's terms in the Kalman core's order and the
+covariance's after them, so a silent reference, whose covariances stay 0 and whose discount is 1,
+leaves the other's update the same bits.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-061
+TITLE: What the coupled core refuses
+KIND: Promise
+WHEN: A ``coupled_kalman`` canceller has three references or more, or holds a ``howl_guard``.
+THEN: The type does not compile, with a message for each.
+RATIONALE: >>>
+At three references every covariance within the product of its variances does not make the matrix
+positive semidefinite, so the clamp of CAF-CANCELLER-062 would not hold it. The guard reads a
+microphone's uncertainty as the variances' sum over its value at reset; where two references are
+alike nothing observes the direction of their difference, and on the feedback preset the coupled
+form's reading rose to -18.2 dB where the guard declares below -23.842, its microphone unprotected
+(``docs/design/joint_update.md``, section 4).
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-062
+TITLE: The coupled core's holds
+KIND: Promise
+WHEN: The coupled core updates a partition's bin.
+THEN: >>>
+After each covariance's downdate, a covariance whose squared magnitude passes the product of its two
+variances is scaled to that bound, and to 0 where the product is not above 0. After every term of
+the innovation's power is summed, a power below its floor, or not a number, is held at the floor:
+the noise's power, or the error's where the transient floor raises it to that, plus the
+regularization.
+<<<
+RATIONALE: >>>
+In exact arithmetic neither acts: the covariance matrix stays positive semidefinite and the
+innovation's power at or above its floor. In ``float``, where two references are alike and their
+paths shorter than the filter, rounding takes a covariance past its bound and the power to its floor
+or below, and the residual stops being a number; either hold alone lost as many of six sets as
+neither (``docs/design/joint_update.md``, 3.5). The two references of a stereo far end and of two
+far ends of their own never reached either hold.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-063
+TITLE: The coupled core's covariances, measured
+KIND: Limit
+WHEN: >>>
+The coupled core runs the scenes of CAF-CANCELLER-064 to 066, and its state is read after every hop.
+<<<
+THEN: >>>
+Every variance is a number at or above 0, and every covariance a number whose squared magnitude
+passes the product of its two variances by at most 4 units in that product's last place: in 0 bins
+of any partition after any hop.
+<<<
+RATIONALE: >>>
+The clamp's square root and division round, so a held covariance may stand a few units over its
+bound; what it must not do is go on past it, where the innovation's power falls through its floor.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-064
+TITLE: Two references alike, in float
+KIND: Limit
+WHEN: >>>
+The coupled core in ``float``, open loop, both references one source and the microphone that source
+through two paths summed, over six seed sets: the Kalman core's feedback preset without
+prewhitening at 48 kHz, hop 64 and 16 partitions, white noise through paths of 64 taps for 20 s with
+near-end noise of 0 or 1e-4, and through paths of 1,024 taps with none; and the echo preset at 16
+kHz, hop 128 and eight partitions, the battery's speech through paths of 128 taps for 30 s with
+near-end noise of 0 or 1e-4.
+<<<
+THEN: >>>
+Every hop's residual is a number in every set, and the misalignment of the paths' sum at the end is,
+over the library's own transforms, -92.0 to -110.3 dB on the feedback preset's paths of 64 with no
+noise, -58.1 to -76.4 with noise, -117.6 to -119.4 with paths of 1,024, and -125.1 to -127.6 and
+-58.5 to -61.5 dB on the echo preset; over vDSP's, -75.1 to -111.1, -54.6 to -78.0, -116.6 to
+-118.4, -124.4 to -127.4 and -59.9 to -61.1 dB; at most -60, -50, -110, -110 and -50.
+<<<
+RATIONALE: >>>
+These are the scenes in which, without the holds of CAF-CANCELLER-062, the sketch lost two, one and
+three of the six sets. The holds do not give the coupled form the diagonal form's identification of
+the sum there: it steps the sum by its smaller posterior. The library's order identifies it further
+than the sketch's, which held -58.1 to -93.3 dB on the feedback preset with no noise. There, with no
+near-end noise, the sum's last decibels are the rounding's, and a transform whose bits differ, as
+vDSP's do from the library's own, moves a set by up to 17.7 dB: the first bound stands above the
+worst of either.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-065
+TITLE: A stereo far end, coupled
+KIND: Limit
+WHEN: >>>
+The echo preset in ``float`` at 16 kHz, a hop of 128 frames and eight partitions, of two references
+and one microphone, the paths 960 taps, runs 30 s of one talker's speech or white noise through two
+far-room paths of 96 taps, the talker moving at 15 s, each reference as it is or through Benesty,
+Morgan and Sondhi's half-wave nonlinearity at a factor a (``half_wave_decorrelator``), the first's
+positive half and the second's negative, by the Kalman core and by the coupled core.
+<<<
+THEN: >>>
+As they are, the coupled core's paths end at -4.6 and -7.2 dB of misalignment on speech and -3.9 and
+-6.1 on white noise, over -8, and its suppression comes back within 3 dB of its least before the
+move 3.5 and 5.0 s after it, against the Kalman core's 5.0 and 9.0. Through the nonlinearity on
+speech its paths end at -13.1 and -16.1 dB at a = 0.1, -20.9 and -23.2 at 0.2, -27.1 and -29.4 at 0.3
+and -34.5 and -37.5 at 0.5, each at least 3 dB under the Kalman core's, and its least suppression
+over 25 to 30 s is 45, 47, 50 and 54 dB, at least 5 over the Kalman core's 39, 37, 35 and 35; at 0.5
+on white noise -46.0 and -49.5 dB, 43 dB of suppression in the half second after the move and 62
+over 25 to 30 s.
+<<<
+RATIONALE: >>>
+One talker's references are correlated and the paths not unique (CAF-CANCELLER-055); the
+nonlinearity makes them unique (Benesty, Morgan and Sondhi, IEEE Trans. Speech and Audio Processing
+6(2), 1998). The Kalman core then identifies them better but cancels less than without it; the
+coupled core identifies them further and holds more suppression than either, and after the move
+keeps what the far-end room does not change. How much of the nonlinearity is audible is
+CAF-HALF-WAVE-DECORRELATOR-004's measurement, not this one's.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-066
+TITLE: Two far ends, coupled
+KIND: Limit
+WHEN: >>>
+The canceller of CAF-CANCELLER-053 runs its held note and speech in either order by the coupled core,
+under the preset, with the discount alone, and with neither statistic.
+<<<
+THEN: >>>
+Speech's path ends at -13.3 and -13.7 dB of misalignment under the preset, the held note first and
+then speech first (the Kalman core's -13.1 and -13.4), -30.1 and -31.6 with the discount alone
+(-30.2 and -30.8), and -30.5 and -33.2 with neither (-30.8 and -33.0): within 0.5 dB of the Kalman
+core's, and within 2 dB with the discount alone. Its least suppression over 25 to 30 s stands within
+2 dB of the Kalman core's.
+<<<
+RATIONALE: >>>
+Independent references do not keep the covariance at 0, so the diagonal form is an approximation
+there and the coupled form the update. With the discount alone, the held note first, the figure
+moves with the order of the arithmetic: -28.3 dB in the sketch's order
+(``docs/design/joint_update.md``, 5.3), -30.1 in the library's.
+<<<

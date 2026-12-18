@@ -7,10 +7,17 @@ around a canceller with the guard that holds it from howling. Its namespace is `
 
 **Status: the seed.** Its stages were written in catenae, on the branch `AEC`, from MuTap's
 echo and feedback cancellers; they move here once, from `AEC` at `4a3c42d`, and are this
-library's own from then. [`PLAN.md`](PLAN.md) will say what is decided here.
+library's own from then. [`PLAN.md`](PLAN.md) says what is decided here.
 
 cat-af builds against a checkout of catenae at a pinned commit, and is a library like any other
 written on it: it meets catenae's public contracts and uses nothing private to it.
+
+```sh
+scripts/fetch_catenae.sh                         # catenae at the pin, into ../catenae
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
 
 ## License
 
