@@ -22,10 +22,10 @@ commit it came from:
 ## Moved from catenae's `AEC` at `4a3c42d`
 
 The cancellers were written in catenae, on the branch `AEC`, and move here once: `AEC` does not
-merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 195 files
+merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 197 files
 are cat-af's own from this commit, edited by hand from here on: the seed moved 182, and the pages
 and probes (`PLAN.md`'s AF2) the C ABI's two sections and its manifest's, the two notebooks and
-their five figures, and the three probes.
+their five figures, the three probes, and the guide's pages Echo and Feedback.
 
 | In cat-af | From catenae at `4a3c42d` |
 |---|---|
@@ -50,6 +50,8 @@ their five figures, and the three probes.
 | `examples/feedback.h` | the same path |
 | `examples/feedback_tables.h` | the same path |
 | `guide/src/figures/echo/convergence.svg`, `double_talk.svg`, `g168_adapted.svg` | the same paths |
+| `guide/src/echo.md` | the same path |
+| `guide/src/feedback.md` | the same path |
 | `guide/src/figures/feedback/loop.svg`, `scoreboard.svg` | the same paths |
 | `include/cat_af/canceller.h` | `include/catenae/canceller.h` |
 | `include/cat_af/canceller_design.h` | `include/catenae/canceller_design.h` |
@@ -190,6 +192,10 @@ What the move changed, by one script run once and by hand after it:
   defines its section under that prefix. The notebooks load it through `cat_af_py.py`, read the
   battery's headers from this tree, and cite `CAF-`; what they print and draw is what they printed
   and drew there, but for the build's line, which names cat-af.
+- **The guide's pages Echo and Feedback are cat-af's**, their steps, listings, figures and numbers as
+  they were: the library that says the thing is cat-af, the commands build over catenae at the pin,
+  the examples print `CAT_AF_EXAMPLE_DONE`, a link to a page of catenae's is absolute, and a
+  requirement of the cancellers' is `CAF-`.
 - **The design documents, audits and sketches keep their words**, as catenae's rule keeps a
   design's: they say `catenae/canceller.h` where the header was when they were written.
 
@@ -261,6 +267,8 @@ These are cat-af's own files, written for the move, that take something of caten
 | `.clang-format`, `.clang-tidy`, `.gitignore`, `requirements/catenae.sgra` | catenae's, copied whole. |
 | `capi/cat_af_c.h`, `capi/CMakeLists.txt`, `capi/exports.map`, `notebooks/cat_af_py.py` | catedyn's C ABI and bridge, with cat-af's names: catenae's `capi/catenae_c.cpp` compiled for this manifest, and its bridge `notebooks/catenae_py.py` loading the shared target under the prefix. |
 | `tests/capi/test_capi.cpp`, `tests/capi/consumer.c` | catenae's C ABI battery and C11 consumer (`tests/capi/`) as catedyn writes them again: the manifest's counts and capacities, the export list, every entry against its chain bit for bit, the maker and the events against the stage's own. |
+| `guide/book.toml`, `guide/theme/santafe.css`, `guide/theme/santafe.js`, `guide/src/SUMMARY.md`, `guide/src/about.md`, `guide/src/glossary.md`, `docs/Doxyfile`, `docs/reference.md`, `requirements/strictdoc_config.py`, `.github/workflows/docs.yml` | catedyn's site, with cat-af's names: catenae's theme copied whole, its guide's book, its reference's Doxygen and its requirements' StrictDoc, built by catenae's `scripts/build_site.sh` over this tree; the guide's About and Glossary pages after catedyn's. |
+| `docs/glossary.md` | The rows of catenae's glossary (`docs/contracts/glossary.md`) at `4a3c42d` that were the cancellers', in catedyn's form, the guide's Glossary printing them. |
 
 ## The license of the carried files, as they had it there
 

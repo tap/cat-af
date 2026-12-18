@@ -72,3 +72,22 @@ endif()
 if(CAT_AF_BUILD_BENCH)
     add_subdirectory(bench)
 endif()
+
+# Every hosted battery image, built by one target, cat_af_test_images, and listed one path to a line
+# in cat_af_test_images.txt: the site's requirement pages report the results of the tests that cite
+# them, whichever image holds them (catenae's scripts/build_site.sh, the docs job), as catenae's own.
+get_property(_cat_af_images GLOBAL PROPERTY CATENAE_TEST_IMAGES)
+if(_cat_af_images AND NOT CMAKE_CROSSCOMPILING)
+    add_custom_target(cat_af_test_images)
+    add_dependencies(cat_af_test_images ${_cat_af_images})
+    set(_cat_af_paths "")
+    foreach(_image IN LISTS _cat_af_images)
+        string(APPEND _cat_af_paths "$<TARGET_FILE:${_image}>\n")
+    endforeach()
+    get_property(_cat_af_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(_cat_af_multi_config)
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/cat_af_test_images.txt" CONTENT "${_cat_af_paths}")
+    else()
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/cat_af_test_images.txt" CONTENT "${_cat_af_paths}")
+    endif()
+endif()

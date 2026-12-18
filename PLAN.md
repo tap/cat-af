@@ -46,7 +46,13 @@ harness in `tests/support/cancellers/` and MuTap's rooms (`tests/fixtures/rooms/
 `tools/fixtures/make_rooms.py`), with the compile-fail cases (`tests/compile_fail/`), the link
 cases (`tests/link/`) and cat-af's own fixtures (`tests/fixtures/cat_af_fixtures/`). `examples/`
 holds the designs as tables and two programs, a call at 16 kHz (`echo.cpp`) and the guarded loop
-at 48 kHz (`feedback.cpp`). `bench/` holds the ratchet's 19 rows (`bench/README.md`).
+at 48 kHz (`feedback.cpp`). `capi/` is the C ABI's sections under the prefix `cat_af_c_`, its battery
+and C11 consumer in `tests/capi/`, and `notebooks/` the executed notebooks over it, `echo` and
+`feedback`, the sources of the guide's figures. `guide/` is the guide, About, Echo, Feedback and the
+Glossary, its listings included from `examples/`, and `docs/` with `docs/reference.md` and
+`docs/glossary.md` the reference's, the site built by catenae's `scripts/build_site.sh`
+(`.github/workflows/docs.yml`). `bench/` holds the ratchet's 19 rows and the probe sets `canceller`,
+`echo` and `feedback` with their ceilings (`bench/README.md`).
 `requirements/` holds the StrictDoc documents. `docs/design/` holds the two designs, `docs/audits/`
 their audits and responses and `docs/sketches/cancellers/` their sketches, MuTap's oracle among
 them: the record, as it was written in catenae. `NOTICE.md` lists what is carried and what is
@@ -126,14 +132,17 @@ a commit from the last day; a run on demand whose `claims` input is set runs the
 The ratchet's rows are counted on catenae's six keys (`.github/workflows/bench.yml`): the
 Cortex-M4 with soft float, the M4F, the M33 and the M55 under `qemu-system-arm`, Hexagon under a
 plugin-enabled `qemu-hexagon`, and the host under callgrind, each gated against
-`bench/baselines.json` within catenae's `scripts/icount.py`'s tolerance.
+`bench/baselines.json` within catenae's `scripts/icount.py`'s tolerance. On the five QEMU keys the
+probes' sizes, start-up and stack are gated against `bench/ceilings.json` by catenae's
+`scripts/ceilings.py`, and on the four Arm keys its `scripts/link_gate.py` holds them to no software
+double and no allocator.
 
 ## 7. Milestones
 
 | | What | State |
 |---|---|---|
 | AF1 | **The seed**: the move from `AEC` at `4a3c42d`, the build over catenae at the pin, the requirements as `CAF-` and their trace, the tree's file for the source checks, the batteries and the claims, the example programs, the ratchet's rows, and CI on every leg with the nightly. | Written. |
-| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with the eleventh kind of row, `E`, an entry's event (catenae's pull request 149, CAT-CAPI-011), the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | The C ABI and the notebooks written; the guide and the probes next. |
+| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with the eleventh kind of row, `E`, an entry's event (catenae's pull request 149, CAT-CAPI-011), the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | The C ABI, the notebooks, the probes and the guide written; the ceilings from AF2's first Bench run. |
 | | **MuTap's retirement** (A13). | The maintainer's. |
 
 ## 8. What is open
