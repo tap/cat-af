@@ -1,0 +1,464 @@
+[DOCUMENT]
+TITLE: feedback_loop
+METADATA:
+  COPYRIGHT: Copyright 2026 Timothy Place
+
+[GRAMMAR]
+IMPORT_FROM_FILE: catenae.sgra
+
+[TEXT]
+STATEMENT: >>>
+What ``feedback_loop`` (``include/cat_af/feedback_loop.h``) promises: a canceller and a forward
+chain closed around a loudspeaker path, the feeds written back as the canceller's references, as
+MuTap's ``afc_chain`` at c6ce7a7.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-001
+TITLE: Its type
+KIND: Promise
+WHEN: ``feedback_loop<Canceller, Forward, MaxDelay, Aux>`` is formed.
+THEN: >>>
+Its input is ``port<S, Mics + Aux>`` and its output ``port<S, R>``, R the canceller's references.
+``Forward`` reads ``port<S, R + 2 Mics>`` and writes ``port<S, R>``, at 1:1, frame-synchronous or a
+hop stage whose input group and quantum divide the canceller's hop; any other does not compile,
+and a ``Forward`` with a control does not, with ``catenae: feedback_loop<> carries no control``.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-002
+TITLE: One hop
+KIND: Promise
+WHEN: A hop of B frames has been gathered, the loop closed.
+THEN: >>>
+In order: the references are the feeds of B + d frames ago, silence before the first; the canceller
+runs on them and the hop's microphones; ``Forward`` runs on its output; the guard's bus gain, where
+the canceller has a guard, scales the feeds; the aux channels are mixed in by the design's
+``mix_design``; and the feeds are written out and into the ring. The output is the same bits as those
+parts run by hand.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-003
+TITLE: Frame by frame
+KIND: Promise
+WHEN: It runs from reset, in any pattern of calls.
+THEN: >>>
+Every call of n frames writes n, input group 1, no shortfall, no lead; the feeds of a hop leave
+B - 1 frames after its last frame, behind B - 1 frames of silence at reset. Its latency is nominal
+B - 1 and ``Forward``'s, ``Forward``'s deviation, with no exact latency. Any split of the input into
+calls gives the same bits.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-004
+TITLE: Its design
+KIND: Promise
+WHEN: ``from_spec(spec, canceller, forward)`` is given a spec, or the constructor and ``set_design()`` a design.
+THEN: >>>
+``from_spec()`` takes the delay to frames, rounded half up, and refuses a rate not above 0 or a delay
+not finite or below 0 as invalid, and a delay past ``MaxDelay`` as out of range. The constructor and
+``set_design()`` refuse a delay past ``MaxDelay`` as ``check::table_rejected``. A design set between
+calls applies from the next hop, the ring and the canceller kept.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-005
+TITLE: The loop period
+KIND: Promise
+WHEN: ``from_spec()`` makes a loop, or ``set_design()`` sets a design.
+THEN: >>>
+It writes the loop period, B + d frames and ``Forward``'s nominal latency rounded, into the
+canceller's design, which a guard's detector reads; without a guard the design is unchanged.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-006
+TITLE: Open
+KIND: Promise
+WHEN: The design's ``closed`` is false.
+THEN: >>>
+The canceller does not run and its state is untouched: ``Forward`` reads silence as the references,
+each microphone as its residual and no estimate, and no bus gain is applied. The loop is then
+``Forward`` behind B - 1 frames: its tails are B - 1 and ``Forward``'s, its residue ``Forward``'s,
+and after any input within full scale and its tail of zeros its output is within that residue. A
+closed loop runs on its own model of the room with its microphones silent, so its tail is not a
+property of its parts, and a caller opens it before a flush.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-007
+TITLE: The bus gain and the aux channels
+KIND: Promise
+WHEN: The loop is closed around a guarded canceller, or has aux channels.
+THEN: >>>
+Each feed is ``Forward``'s output times that hop's bus gain, the canceller's guard's, and then
+the aux channels' mix, which ramps over its design's frames when the design changes, as ``mix``
+does; at a unity matrix the feed is ``Forward``'s output plus the aux channel, bit for bit.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-008
+TITLE: Reaching inside
+KIND: Promise
+WHEN: A host reads or sets a part between calls.
+THEN: >>>
+``canceller()`` and ``forward()`` give the parts, ``canceller_state()`` and ``forward_state()``
+their states, so the canceller's reading, its path and its events, and a stage of ``Forward`` by
+``apply_design``, are reached as a chain's stages are. Its 512 bytes follow its parts': it is
+exempt where the canceller or ``Forward`` is.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-009
+TITLE: The direct path's alignment
+KIND: Limit
+WHEN: >>>
+A loop around ``canceller<float, 1, 1, 64, 16, kalman, speech_prewhitening<float>>`` with ``MaxDelay``
+480 runs closed for 1,500 hops of speech at the exact limit less 6 dB, around a room whose
+electrical delay is 417 frames (480 less B - 1), its forward the residual under a gain, at a design
+delay of 384 frames and at 0.
+<<<
+THEN: >>>
+Its loop period is 448 frames. The filter's largest tap stands at the room's largest tap plus 32 at a
+delay of 384 and plus 416 at a delay of 0, within 4 taps: 83 and 467 in the cabin, as MuTap's. Over
+five seed sets the median stable gain added aligned is at least the unaligned one: +19.80 against
++16.29 dB in the cabin (MuTap's to the digit) and +21.91 against +16.64 dB in mt9 (MuTap's +21.91 and
++16.29).
+<<<
+RATIONALE: >>>
+The reference's delay puts the direct path at the filter's margin of 32 taps; without it the path
+lands 416 taps in, and the loop holds about 3.5 dB less gain. The loop period is 448 where MuTap's
+was 480: catenae's loop is B - 1 frames late itself, so the room's delay is 417 to keep MuTap's path.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-010
+TITLE: Two microphones in a loop
+KIND: Limit
+WHEN: >>>
+A loop around ``canceller<float, 1, 2, 64, 16, kalman, speech_prewhitening<float>>``, its forward the
+two residuals summed under a gain, runs closed for 1,500 hops: microphone 0 hears the cabin and
+microphone 1 mt5, each with its own speech, at the exact limit of the two rooms' sum less 6 dB and a
+design delay of 384.
+<<<
+THEN: >>>
+The feed stays finite, its largest hop's RMS below 100. Each microphone's filter converges, its
+uncertainty below -16 dB and its misalignment below -4 dB: over five seed sets -19.04 to -19.31 and
+-18.76 to -18.95 dB, -6.19 to -7.01 and -5.87 to -6.54 dB, MuTap's to the printed digit, the feed's
+largest RMS 2.896 to 3.237 against MuTap's 2.898 to 3.232.
+<<<
+RATIONALE: >>>
+Two microphones on one feed share the references' ring and each its own filter; neither's
+convergence takes the other's.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-011
+TITLE: The battery's plate
+KIND: Limit
+WHEN: >>>
+The battery's plate, Dattorro's figure 1 at table 1's parameters with its modulation left out, runs
+at 29,761 Hz and at 48 kHz.
+<<<
+THEN: >>>
+At 29,761 Hz its lengths are table 1's and its taps table 2's, and an impulse is silent before frame
+266 on the left and 353 on the right. At 48 kHz its T60 from Schroeder's T30 is 1.2005, 1.9810,
+3.8713 and 8.4821 s on the left at decay 0.3, 0.5, 0.7 and 0.85, the mid within 0.004 s of it, and
+the mix at wet 0.30 has a level of -2.207, -1.980, -1.457 and -0.358 dB for a white input.
+<<<
+RATIONALE: >>>
+The rows behind the canceller read against this plate, which is not MuTap's: its FAUST plates are
+not carried, and the battery's is written from the paper.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-012
+TITLE: What the plate costs a bare loop
+KIND: Limit
+WHEN: >>>
+The mix at wet 0.30, its left return, closes a loop with no canceller at a delay of 480 frames around
+the four 4096-tap rooms.
+<<<
+THEN: >>>
+The median stable gain it costs, by the bound and exactly, is +1.5314 and +1.9698 dB at decay 0.5,
++4.4001 and +4.9445 at 0.7 and +8.7987 and +8.8537 at 0.85 (MuTap's FAUST plate: +0.2990 and +0.0625,
++1.6114 and +1.1364).
+<<<
+RATIONALE: >>>
+The cost is the plate's own, which the canceller has to win back.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-013
+TITLE: The canceller behind the plate
+KIND: Limit
+WHEN: >>>
+``canceller<double, 1, 1, 64, 16, kalman, speech_prewhitening<double, 16, 400, 1024>>`` at MuTap's
+karaoke defaults runs in a ``feedback_loop`` whose forward is its residual under a gain into the
+plate's mix, converges for 1,500 hops at the exact limit less 6 dB around the cabin at 480 frames,
+and is probed for 10 s a step of a bisection to 0.5 dB, over five seed sets.
+<<<
+THEN: >>>
+The median stable gain over the dry open loop is +11.56 dB alone, MuTap's to the digit, and +11.28,
++14.66, +14.66 and +16.06 dB behind decay 0.5 at wet 0.15 and 0.30 and decay 0.7 and 0.85 at 0.30,
+each over 7 dB; the median cost against the canceller alone is -0.28, -3.38, -2.53 and -5.62 dB,
+each under 3.5, where MuTap's largest was +0.56.
+<<<
+RATIONALE: >>>
+A reverb in the forward path must not take the gain the canceller holds.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-014
+TITLE: Two places for a shift behind the plate
+KIND: Limit
+WHEN: >>>
+The library's ``frequency_shifter`` stands in a forward chain with the plate's mix, either ahead of
+the mix, the whole bus shifted, or beside the plate on the dry path, the plate fed the input
+unshifted; and the loop of CAF-FEEDBACK-LOOP-013 runs each, the held note on the cabin at 480 frames,
+the plate at decay 0.5 and wet 0.30 and a shift of 2 Hz, over five seed sets.
+<<<
+THEN: >>>
+The dry-only shift is the crossfade of the shifted input and the plate's own return of the input,
+within 1e-12 in ``double`` at 48 kHz, its latency the shifter's; at 0 Hz and wet 0 it is its input,
+bit for bit. In the loop the whole-bus shift holds more stable gain than the dry-only shift, the
+median of the one less the other over 0: +3.38 dB, where MuTap's with its own shifter was +3.09.
+<<<
+RATIONALE: >>>
+A shift ahead of the plate decorrelates its tail too; one on the dry path alone leaves the tail
+correlated with the input, which the canceller has to follow. This is runaway alone: MuTap's ramps
+with its criterion heard the dry-only shift later.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-015
+TITLE: A shift on a held note
+KIND: Limit
+WHEN: >>>
+The loop of CAF-FEEDBACK-LOOP-013 runs without the plate, its forward path the residual under a gain
+and the library's ``frequency_shifter``, the held note on the cabin, the Kalman core behind the
+speech cascade or MuTap's ``partitioned_fdaf`` at its defaults with no prewhitening, over five seed
+sets.
+<<<
+THEN: >>>
+At a round trip of 128 frames the canceller alone holds a median ASG under 4 dB (-1.00), a shift of
+5 Hz one over 9 dB (+12.50), the shift's median gain over the canceller alone is over 8 dB (+12.50)
+and the Kalman core's over the naive core behind the shift over 15 dB (+27.50). At 480 frames the
+canceller alone holds a median ASG over 8 dB (+11.50, MuTap's to the digit), and behind a shift of
+5 Hz at each set's limit alone + 3 dB at least 3 of 5 sets do not run away (4 of 5; MuTap's own
+shifter, 5).
+<<<
+RATIONALE: >>>
+A shift decorrelates the loudspeaker from the near end, as prewhitening does, and the two are
+complements: the shift rescues the held note where the loop is short, and it does not stand in for
+prewhitening. These are runaway limits on a periodic note, a worst case for the shift.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-016
+TITLE: The dry limit of two microphones
+KIND: Limit
+WHEN: >>>
+A loop around ``canceller<double, 1, 2, 64, 16, kalman, speech_prewhitening<double>>``, open, its
+forward the two microphones summed under a gain, runs on 10 s of two singers holding one note, with
+no leakage between them, microphone 0 hearing one path and microphone 1 another: the cabin's taps
+from 0 and from 256, or mt5 and mt9, at a round trip of 480 or 960 frames; its gain is bisected to
+0.1 dB, a howl a hop of the bus at an RMS of 100.
+<<<
+THEN: >>>
+The gain at which it howls is the exact limit of the two paths' sum within 1 dB: +0.08 dB over it at
+480 frames and +0.16 at 960 on both pairs, MuTap's to the digit.
+<<<
+RATIONALE: >>>
+The loop from the bus to the bus is the gain, the round trip and the sum of the paths, so two
+microphones' limit is the limit of their sum.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-017
+TITLE: Two microphones through leakage
+KIND: Limit
+WHEN: >>>
+The loop of CAF-FEEDBACK-LOOP-010 runs with microphone 0 in mt5 and microphone 1 in mt9, each
+hearing the other's singer through a leakage path 10 dB down, the singers speaking independently or
+holding one note in phase, over five seed sets.
+<<<
+THEN: >>>
+The bus stays finite, its largest hop's RMS under 20 (3.79 at most). With speech each microphone's
+median uncertainty is under -14 dB and its misalignment under -3 dB: -17.80 and -17.89, -4.58 and
+-5.69, MuTap's within 0.01 dB in every set. With the held note its uncertainty is under -7 dB
+(medians -12.14 and -13.05, where MuTap's harness, its gain applied in ``double``, has -11.18 and
+-13.60), its misalignment not bounded.
+<<<
+RATIONALE: >>>
+A microphone that hears the other's singer still converges on the shared reference. After a held
+note in phase at both microphones the estimate carries the closed loop's bias rather than the room.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-018
+TITLE: Several feeds' stable gain
+KIND: Limit
+WHEN: >>>
+The battery's loop of several feeds runs around ``canceller<double, R, 1, 64, 16, kalman,
+speech_prewhitening<double>>`` at the feedback preset with no guard, at 48 kHz and a round trip of
+480 frames, its forward a mix of the residual into R feeds and a ``frequency_shifter`` on each, in
+the cabin's pair (its taps from 0 and from 256) or mt5 and mt9, in three scenes at unit mix: one feed
+playing the two paths' sum shifted by 2 Hz; two feeds both shifted by 2 Hz, alike; and two shifted by
+2 and -2 Hz, apart. Each converges for 20 s at the sum's exact limit less 3 dB, and its stable gain
+over that limit is bisected to 0.5 dB on 2 s probes of copies of the loop, and the same of a loop
+whose canceller holds 0; over five seed sets, on speech, music and the held note.
+<<<
+THEN: >>>
+Alike, two feeds' median stable gain is not under one feed's by more than 1.25 dB on speech, 1 dB on
+music and 1.5 dB on the held note, one feed's over 18 dB on speech and music and 10 on the held note
+(one feed +22.03 and +22.03 dB on speech, +21.31 and +22.03 on music, +12.33 and +17.72 on the held
+note, in the cabin and in mt5+mt9; alike +20.95 and +22.39, +20.95 and +22.39, +13.41 and +16.28).
+Apart, it is over 18 dB and not under one feed's by more than 1 dB on speech (+22.75 and +22.03); on
+music it is over 12 dB and at least 2 under one feed's (+17.00 and +14.84), and on the held note over
+7 and under one feed's (+11.97 and +10.53). With the canceller held at 0, the shifts apart hold at least
+1 dB more than one shift on every material (+3.70 and +2.98 against +1.19 on speech, +3.34 and +4.06
+against +0.83 and +1.55 on music, +4.06 and +3.70 against +1.55 on the held note).
+<<<
+RATIONALE: >>>
+Apart, the feeds are correlated without being alike, and the canceller's diagonal update, which
+takes each reference's partitions as more partitions of one filter, adds less to what the shifts
+hold than it adds to one shift: by the medians 6.8 and 9.7 dB less on music, 2.9 and 9.3 on the held
+note and 1.8 and 1.8 on speech. Alike, the feeds are one signal, and the canceller adds what it adds
+to one feed. An update across the references, the coupled core's, recovers part of the difference
+on the held note and little of it on music (CAF-FEEDBACK-LOOP-022).
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-019
+TITLE: Several feeds' paths
+KIND: Limit
+WHEN: >>>
+The loops of CAF-FEEDBACK-LOOP-018 have converged, and each path's misalignment and that of the sum
+the mix plays are read from the true room over the taps the filter covers.
+<<<
+THEN: >>>
+Apart, each path's median misalignment is under -6 dB on speech (-8.25 and -7.82 in the cabin, -7.93
+and -8.51 in mt5+mt9) and under -4 dB on music (-6.67 and -5.49, -6.05 and -6.25), and on speech the
+sum's is under -6 dB (-8.12 and -8.53). Alike, the sum's is under -8 dB on speech (-9.77 and -10.20)
+and -6 on music (-8.71 and -7.51), and neither path's is under -4 dB (-2.18 to -3.14); one feed's is
+under -6 dB on music (-8.14 and -6.75). On the held note no median misalignment is under -1 dB (+1.63
+to +4.79).
+<<<
+RATIONALE: >>>
+Feeds shifted alike are one signal, so their paths are not unique (Sondhi, Morgan and Hall, IEEE
+Signal Processing Letters 2(8), 1995): the canceller finds the sum it hears. Shifted apart they
+differ by 4 Hz, which in 20 s tells the paths apart. A held note has too few frequencies to identify
+a path at all.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-020
+TITLE: A change of the monitor mix
+KIND: Limit
+WHEN: >>>
+The loops of CAF-FEEDBACK-LOOP-018 run on speech at the sum's exact limit plus 6 dB, where the
+canceller alone holds the loop. The second feed's mix steps from 1 to 1/4, and a loop converged at
+1/4 steps back to 1; one feed's room changes the same way, its second path's part. The feedback the
+canceller leaves is measured over the second before, at its loudest 0.1 s in the two after, and over
+the last four of ten.
+<<<
+THEN: >>>
+No change howls in any set. By the medians, each change's loudest 0.1 s rises over the larger of the
+levels before and after by at most 10 dB and is back within 3 dB of it in 1.5 s at most: one feed's
+room +4.63 and +6.20 dB going down and +6.89 and +8.99 going up; alike +2.34 and +3.47 going down,
+at least 1, and +6.46 and +7.81 going up; apart -1.52 and -1.02 going down, at most 0.5, and +3.65
+and +2.82 going up; each back in 0.4 s at most.
+<<<
+RATIONALE: >>>
+A feed's mix is in its reference, so a canceller that knows each path follows a change of the mix
+at once, as the feeds apart do going down. Alike, the paths not known, the change is the failure of
+their non-uniqueness, and it is smaller and shorter than one feed's when the room itself changes as
+much.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-021
+TITLE: Several feeds behind the NLMS core
+KIND: Limit
+WHEN: >>>
+The loops of CAF-FEEDBACK-LOOP-018 to 020 run with the NLMS core, MuTap's ``partitioned_fdaf`` at its
+defaults per hop, behind the same prewhitening.
+<<<
+THEN: >>>
+Every median stable gain is over 12 dB on speech (+13.41 to +16.28), 5 dB on music (+6.22 to
++15.20) and 4 dB on the held note (+4.42 to +10.17). Apart, it is at least 1.5 dB under one feed's on
+speech (+13.41 against +16.28 and +15.92) and 4 dB on music (+6.58 and +6.22 against +13.77 and
++12.69); on the held note +7.30 and +4.42 against +9.45 and +9.45. No path is identified: every
+median misalignment is over -3 dB on speech (-1.55 to +0.41), -6 dB on music (-3.69 to -0.38) and
+-1 dB on the held note (+3.35 to +8.04). No change of the monitor mix howls in any set, its median rise at most 5 dB (+3.10) and
+its recovery at most 0.5 s (0.10).
+<<<
+RATIONALE: >>>
+The NLMS core tracks the loop rather than identifying it, with one feed as with two. Its normalizer
+sums both references' power, so with two feeds alike on speech each path's update is half of one
+feed's and their sum the same, and the figures are one feed's to the digit in every set; its
+correlation gate's chance level counts both references' cells, so where that gate acts, on music and
+the held note, they differ.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-022
+TITLE: Several feeds behind the coupled core
+KIND: Limit
+WHEN: >>>
+The loops of CAF-FEEDBACK-LOOP-018 to 020 run with the coupled Kalman core, ``coupled_kalman``, at
+the same preset behind the same prewhitening.
+<<<
+THEN: >>>
+Apart, two feeds' median stable gain is over 18 dB and not under one feed's by more than 1 dB on
+speech (+22.39 and +22.03), each path's median misalignment under -5 dB (-8.53 to -7.90); on music
+over 14 dB and at least 2 under one feed's (+17.72 and +15.92, the Kalman core's +17.00 and +14.84),
+each path under -4 dB (-6.73 to -5.54); and on the held note over 12 dB and not under one feed's by
+more than 4 (+14.12 and +14.12, against one feed's +12.33 and +17.72 and the Kalman core's +11.97 and
++10.53). Alike, it is not under one feed's by more than 1.25 dB on speech (+20.95 and +21.31), 1.5 on
+music (+22.39 and +20.95) and 4.5 on the held note (+12.33 and +13.77), and the sum's median
+misalignment is under -8 dB on speech (-10.38 and -11.14) and -6 on music (-9.45 and -8.08). No
+change of the monitor mix howls in any set, each median rise at most 10 dB and recovery at most
+1.5 s (alike +2.99 and +4.13 dB going down and +6.95 and +8.89 going up, back in 0.5 s at most).
+<<<
+RATIONALE: >>>
+The coupled core updates the two references together, so apart it recovers what the diagonal update
+loses by its approximation: 2.2 and 3.6 dB on the held note, which in the cabin then holds 1.8 dB
+over one feed, and 0.7 and 1.1 dB on music, which stays 3.6 and 6.1 dB under one feed, the canceller
+adding 6.1 and 8.6 dB less than with one feed. Most of music's loss apart is therefore not the
+approximation's. Alike, its posterior for the feeds' sum is smaller than the Kalman core's and it
+steps the sum less: on the held note it holds 1.1 and 2.5 dB under the Kalman core.
+<<<
+
+[REQUIREMENT]
+UID: CAF-FEEDBACK-LOOP-023
+TITLE: A talker who pauses
+KIND: Limit
+WHEN: >>>
+Each core behind the speech cascade, 16 partitions of 64 frames at 48 kHz, closes the loop at 20 dB
+under the limit of a room of 1100 frames through the loudspeaker's band, the loop's delay 95 frames
+past a hop, for 8 s: a white talker at -26 dBFS RMS in syllables of 250 ms and gaps of 150 ms into a
+microphone whose own noise is white at -70 dBFS RMS. The Kalman core runs at its feedback preset,
+the talker with its gaps and without them, and with its transient floor at 4; the NLMS core at its
+feedback preset, and with its IPC step scaling and its transient gate at 4. And the tonal near end
+of CAF-CANCELLER-040 runs with the Kalman core's transient floor at 4, in each seed set.
+<<<
+THEN: >>>
+Over the last 3 s, against the talker at the gain, the Kalman core's feed stands at +68.7 dB at its
+preset with the gaps and at +0.0 without them, and at +0.0 with its floor; the NLMS core's feed is not
+finite at its preset, and at +0.4 dB with its gates. The floor of 4 costs 8.44 dB of stable gain on
+the tonal near end, a median of +7.19 to -1.25 (-1.56 to -0.62). The battery holds the presets past
+20 dB or not finite, each held run under 1 dB, and the cost over 2 dB.
+<<<
+RATIONALE: >>>
+Both feedback presets are MuTap's ``pem_afc_preset``, which leaves each core's protection against a
+jump in the near end off, and they stay so, so the guard's rows, the several feeds' and the claims
+keep their figures. In a pause the microphone holds only its own noise and the loop's residue, and
+each core adapts on it; when the talker starts again the jump throws the filter off and the loop
+diverges, 20 dB under its limit. The floor and the gates stop that, and cost what CAF-CANCELLER-040
+measures on a tonal near end, where they cannot tell the loop ringing up from a jump. The feedback
+example turns the floor on. The sketch ``docs/sketches/cancellers/pauses/`` gives the scene over three
+rooms and two gains.
+<<<
