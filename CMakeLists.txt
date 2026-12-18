@@ -3,7 +3,8 @@
 # cat-af's build: the library over catenae's targets, catenae taken from a checkout at the pin
 # (cmake/cat_af_catenae.cmake), and its battery made with the test support catenae offers
 # (catenae's cmake/catenae_testing.cmake): three images, the compile-fail cases and the link cases
-# at the two check levels, and the claims' two images where CAT_AF_BUILD_CLAIMS asks for them.
+# at the two check levels, and the claims' two images where CAT_AF_BUILD_CLAIMS asks for them; the
+# examples' programs; and its C ABI, under the prefix cat_af_c_.
 cmake_minimum_required(VERSION 3.25)
 project(cat_af VERSION 0.0.0 LANGUAGES CXX)
 
@@ -11,6 +12,8 @@ option(CAT_AF_BUILD_TESTS "Build cat-af's battery" ${PROJECT_IS_TOP_LEVEL})
 option(CAT_AF_BUILD_CLAIMS "Build the claims' images, medians over seed sets, for the claims job (label claims)" OFF)
 option(CAT_AF_BUILD_BENCH "Build the ratchet's workloads of the cancellers (bench/)" OFF)
 option(CAT_AF_BUILD_EXAMPLES "Build the examples, echo and feedback" ${PROJECT_IS_TOP_LEVEL})
+option(CAT_AF_BUILD_CAPI "Build the C ABI from capi/cat_af_manifest.h, and its shared target on a host"
+       ${PROJECT_IS_TOP_LEVEL})
 
 # The standard and the flags, as catenae's own build has them: no exceptions and no RTTI anywhere,
 # the test framework included.
@@ -54,12 +57,17 @@ if(NOT MSVC)
     target_compile_options(cat_af PRIVATE -ffunction-sections -fdata-sections)
 endif()
 
-if(CAT_AF_BUILD_TESTS)
+if(CAT_AF_BUILD_TESTS OR CAT_AF_BUILD_EXAMPLES)
     enable_testing()
+endif()
+if(CAT_AF_BUILD_TESTS)
     add_subdirectory(tests)
 endif()
 if(CAT_AF_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+if(CAT_AF_BUILD_CAPI)
+    add_subdirectory(capi)
 endif()
 if(CAT_AF_BUILD_BENCH)
     add_subdirectory(bench)

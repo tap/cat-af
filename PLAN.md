@@ -117,7 +117,9 @@ soft float, the M4F, the M33 and the M55 under `qemu-system-arm`, and Hexagon un
 `qemu-hexagon`, each at C++17 and both check levels, against catenae at the pin
 (`.github/workflows/ci.yml`). The canceller image's long checks run under QEMU on the M55 alone,
 the feedback image's 24 longest on the hosts and as claims alone (the cancellers' design, Q and T).
-A job runs the source checks, clang-format, clang-tidy and the trace. The nightly builds Linux GCC
+A job runs the source checks, clang-format, clang-tidy and the trace, and another executes the
+notebooks again against the shared target in catenae's pinned environment and compares what they
+print and draw. The nightly builds Linux GCC
 13 and Clang 18 at both levels against catenae's `main`, and the claims at the pin when `main` has
 a commit from the last day; a run on demand whose `claims` input is set runs the claims too.
 
@@ -131,7 +133,7 @@ plugin-enabled `qemu-hexagon`, and the host under callgrind, each gated against
 | | What | State |
 |---|---|---|
 | AF1 | **The seed**: the move from `AEC` at `4a3c42d`, the build over catenae at the pin, the requirements as `CAF-` and their trace, the tree's file for the source checks, the batteries and the claims, the example programs, the ratchet's rows, and CI on every leg with the nightly. | Written. |
-| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with its tenth kind of row, the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | After catenae's CB7. |
+| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with the eleventh kind of row, `E`, an entry's event (catenae's pull request 149, CAT-CAPI-011), the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | The C ABI and the notebooks written; the guide and the probes next. |
 | | **MuTap's retirement** (A13). | The maintainer's. |
 
 ## 8. What is open

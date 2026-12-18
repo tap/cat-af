@@ -22,13 +22,18 @@ commit it came from:
 ## Moved from catenae's `AEC` at `4a3c42d`
 
 The cancellers were written in catenae, on the branch `AEC`, and move here once: `AEC` does not
-merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 182 files
-are cat-af's own from this commit, edited by hand from here on.
+merge into catenae's `main` and stays as the record (catenae's `PLAN.md`, its D71). These 191 files
+are cat-af's own from this commit, edited by hand from here on: the seed moved 182, and the pages
+and probes (`PLAN.md`'s AF2) the C ABI's two sections and its manifest's, the two notebooks and
+their five figures.
 
 | In cat-af | From catenae at `4a3c42d` |
 |---|---|
 | `bench/icount/canceller_main.cpp` | the same path |
 | `bench/icount/cancellers_main.cpp` | the same path |
+| `capi/cat_af_manifest.h` | `capi/catenae_manifest.h`, its sections `CATENAE_C_ECHO` and `CATENAE_C_FEEDBACK` |
+| `capi/echo.cpp` | the same path |
+| `capi/feedback.cpp` | the same path |
 | `docs/audits/2026-12-08-cancellers-design-response.md` | the same path |
 | `docs/audits/2026-12-08-cancellers-design.md` | the same path |
 | `docs/audits/2026-12-16-joint-update-design-response.md` | the same path |
@@ -41,6 +46,8 @@ are cat-af's own from this commit, edited by hand from here on.
 | `examples/feedback.cpp` | the same path |
 | `examples/feedback.h` | the same path |
 | `examples/feedback_tables.h` | the same path |
+| `guide/src/figures/echo/convergence.svg`, `double_talk.svg`, `g168_adapted.svg` | the same paths |
+| `guide/src/figures/feedback/loop.svg`, `scoreboard.svg` | the same paths |
 | `include/cat_af/canceller.h` | `include/catenae/canceller.h` |
 | `include/cat_af/canceller_design.h` | `include/catenae/canceller_design.h` |
 | `include/cat_af/detail/canceller_kernel.h` | `include/catenae/detail/canceller_kernel.h` |
@@ -53,6 +60,8 @@ are cat-af's own from this commit, edited by hand from here on.
 | `include/cat_af/howl_guard.h` | `include/catenae/howl_guard.h` |
 | `include/cat_af/residual_suppressor.h` | `include/catenae/residual_suppressor.h` |
 | `include/cat_af/residual_suppressor_design.h` | `include/catenae/residual_suppressor_design.h` |
+| `notebooks/echo.ipynb` | the same path |
+| `notebooks/feedback.ipynb` | the same path |
 | `requirements/canceller.sdoc` | the same path |
 | `requirements/canceller_design.sdoc` | the same path |
 | `requirements/feedback_loop.sdoc` | the same path |
@@ -173,6 +182,11 @@ What the move changed, by one script run once and by hand after it:
   keeps its `CAT-`.
 - **The images are `cat_af_tests_`**, the workloads `cat_af_icount_`, the examples
   `cat_af_example_`, each test of an image registered as in catenae.
+- **The C ABI is cat-af's**, under the prefix `cat_af_c_`: the sections are its manifest's
+  `CAT_AF_C_ECHO` and `CAT_AF_C_FEEDBACK`, their rows as they were, and each definitions file
+  defines its section under that prefix. The notebooks load it through `cat_af_py.py`, read the
+  battery's headers from this tree, and cite `CAF-`; what they print and draw is what they printed
+  and drew there, but for the build's line, which names cat-af.
 - **The design documents, audits and sketches keep their words**, as catenae's rule keeps a
   design's: they say `catenae/canceller.h` where the header was when they were written.
 
@@ -182,9 +196,9 @@ The canceller's arithmetic is MuTap's, expression for expression, so that its bi
 where its numbers are; its structure as a stage, its design and its readings were written in
 catenae (`docs/design/cancellers.md`). The rows are catenae's `NOTICE.md` at `4a3c42d`, each path
 the file's here and the third column as it was written there, where *catenae's* names the library
-the files were written in; the rows of `frequency_shifter`, which stays in catenae, and of the
-notebooks, which are not here yet, are catenae's. The oracle in `docs/sketches/cancellers/oracle/`
-is throwaway evidence that compiles against a MuTap checkout and copies nothing from it.
+the files were written in; the rows of `frequency_shifter`, which stays in catenae, are catenae's.
+The oracle in `docs/sketches/cancellers/oracle/` is throwaway evidence that compiles against a MuTap
+checkout and copies nothing from it.
 
 | Here | There | What changed |
 |---|---|---|
@@ -222,6 +236,8 @@ is throwaway evidence that compiles against a MuTap checkout and copies nothing 
 | `tests/support/cancellers/closed_loop.h`, `loudspeaker_band.h`, `loop_battery.h` | `tests/support/closed_loop.h`, `loudspeaker_band.h`, `tests/test_closed_loop.cpp` and `tests/test_pem_afc.cpp` (their helpers) | The loop around a bare canceller, its probe and its bisection, in MuTap's order; the helpers the claims share in one header |
 | `tests/support/cancellers/itu_signals.h`, `itu_levels.h`, `itu_chain.h` | `tests/support/itu_signals.h`, `itu_levels.h`, `window.h`, `itu_chain.h`, `tests/test_g168.cpp` | Their signals, meters and chain, in MuTap's order; the composite source signal converted a period at a time, within 4.6e-6 of the stream converted whole (the battery's `CssByPeriodIsTheStreamConvertedWhole`) |
 | `tests/fixtures/rooms/rir_cabin.h`, `rir_studio.h`, `rir_hall.h`, `rir_rehearsal.h` | `tests/fixtures/rir_cabin.h`, `rir_studio.h`, `rir_hall.h`, `rir_rehearsal.h` | MuTap's values, text for text, in catenae's namespace and form |
+| `notebooks/feedback.ipynb` | `notebooks/afc_demo.ipynb` (its sections, its generators of rooms and material, its closed loop and its bisection) | Written again over catenae's C ABI and measured again in `float`, each figure asserted; the example's loop and the talker who pauses catenae's |
+| `notebooks/echo.ipynb` | `notebooks/itu_compliance.ipynb`, `tools/notebook/itu_dump.cpp` (its sections, scenes and rows) | Written again over catenae's C ABI, the scenes, signals and meters in numpy from the battery's carried `itu_signals.h`, `itu_levels.h` and `itu_chain.h`, measured again in `float`; the example's call catenae's |
 | `bench/icount/cancellers_main.cpp` | `bench/icount/icount_main.cpp` (its corpus and its scenarios' shapes) | MuTap's corpus, its far end, echo and near end, over catenae's stages and the examples' designs; the scenarios catenae's, one binary each, on catenae's keys |
 | `tools/fixtures/make_rooms.py`, `tools/fixtures/requirements.txt` | `tools/fixtures/make_rir_fixtures.py`, `tools/fixtures/requirements.txt` | Its rooms and their conditioning unchanged, its output in catenae's form; it writes the committed floats for three rooms and all but one, 2 units in the last place apart, for the rehearsal room |
 
@@ -240,6 +256,8 @@ These are cat-af's own files, written for the move, that take something of caten
 | `scripts/fetch_catenae.sh`, `workshop.toml`, `include/cat_af/namespace.h` | catedyn's, with cat-af's names. |
 | `.github/workflows/ci.yml`, `.github/workflows/bench.yml` | catedyn's legs and keys, their install steps and pins, from catenae's workflows; the claims job from catenae's `ci.yml` at `4a3c42d`. |
 | `.clang-format`, `.clang-tidy`, `.gitignore`, `requirements/catenae.sgra` | catenae's, copied whole. |
+| `capi/cat_af_c.h`, `capi/CMakeLists.txt`, `capi/exports.map`, `notebooks/cat_af_py.py` | catedyn's C ABI and bridge, with cat-af's names: catenae's `capi/catenae_c.cpp` compiled for this manifest, and its bridge `notebooks/catenae_py.py` loading the shared target under the prefix. |
+| `tests/capi/test_capi.cpp`, `tests/capi/consumer.c` | catenae's C ABI battery and C11 consumer (`tests/capi/`) as catedyn writes them again: the manifest's counts and capacities, the export list, every entry against its chain bit for bit, the maker and the events against the stage's own. |
 
 ## The license of the carried files, as they had it there
 

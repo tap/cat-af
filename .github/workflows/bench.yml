@@ -147,7 +147,8 @@ jobs:
       - name: Build the workloads (Release, C++17)
         run: |
           toolchain="$(echo '${{ matrix.toolchain }}' | sed "s|CATENAE/|$CATENAE/|")"
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $toolchain -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_BENCH=ON
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $toolchain -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_EXAMPLES=OFF \
+            -DCAT_AF_BUILD_CAPI=OFF -DCAT_AF_BUILD_BENCH=ON
           cmake --build build -j 4
 
       - name: Count them against the baselines
