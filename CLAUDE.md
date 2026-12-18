@@ -22,7 +22,7 @@ leg at both levels with a nightly against catenae's `main` and the claims. **AF2
 sections, the notebooks, the guide's pages and the probes, comes after catenae's CB7 (`PLAN.md`
 A12). Its first part is written: the C ABI under the prefix `cat_af_c_` (`capi/`: the manifest
 `cat_af_manifest.h` with the sections `echo` and `feedback` moved from `AEC`, the feedback loop's
-guard driven by rows of the eleventh kind, `E`, its events; the header `cat_af_c.h`, the export
+guard driven by rows of the twelfth kind, `E`, its events; the header `cat_af_c.h`, the export
 list, the build, and catenae's `capi/catenae_c.cpp` compiled for this manifest), its battery and C11
 consumer (`tests/capi/`, label `capi`); and the notebooks `echo` and `feedback` (`notebooks/`,
 through the bridge `cat_af_py.py` over catenae's `catenae_py.py`), executed against the shared

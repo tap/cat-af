@@ -142,7 +142,7 @@ double and no allocator.
 | | What | State |
 |---|---|---|
 | AF1 | **The seed**: the move from `AEC` at `4a3c42d`, the build over catenae at the pin, the requirements as `CAF-` and their trace, the tree's file for the source checks, the batteries and the claims, the example programs, the ratchet's rows, and CI on every leg with the nightly. | Written. |
-| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with the eleventh kind of row, `E`, an entry's event (catenae's pull request 149, CAT-CAPI-011), the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | The C ABI, the notebooks, the probes and the guide written; the ceilings from AF2's first Bench run. |
+| AF2 | **The pages and the probes** (A12): the C ABI's sections `echo` and `feedback` with the twelfth kind of row, `E`, an entry's event (catenae's pull request 149, CAT-CAPI-012), the notebooks `echo` and `feedback`, cat-af's guide (Echo, Feedback), and the probe sets `canceller`, `echo` and `feedback` with their ceilings and link gates. | The C ABI, the notebooks, the probes and the guide written; the ceilings from AF2's first Bench run. |
 | | **MuTap's retirement** (A13). | The maintainer's. |
 
 ## 8. What is open

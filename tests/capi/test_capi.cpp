@@ -119,7 +119,7 @@ namespace {
     EXPECT_TRUE((ccap) % 64 == 0 && (scap) % 64 == 0 && (wcap) % 64 == 0) << #name;
         CAT_AF_C_MANIFEST(CAT_AF_C_TEST_CHAIN, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
                           CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
-                          CATENAE_C_SKIP)
+                          CATENAE_C_SKIP, CATENAE_C_SKIP)
 #undef CAT_AF_C_TEST_CHAIN
     }
 
@@ -137,7 +137,7 @@ namespace {
 #define CAT_AF_C_NAMES_EVENT(name, event) v.push_back("cat_af_c_" #name "_" #event);
         CAT_AF_C_MANIFEST(CAT_AF_C_NAMES_CHAIN, CATENAE_C_SKIP, CAT_AF_C_NAMES_MAKER, CATENAE_C_SKIP,
                           CAT_AF_C_NAMES_SETTER, CAT_AF_C_NAMES_READER, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
-                          CATENAE_C_SKIP, CAT_AF_C_NAMES_EVENT)
+                          CATENAE_C_SKIP, CATENAE_C_SKIP, CAT_AF_C_NAMES_EVENT)
 #undef CAT_AF_C_NAMES_CHAIN
 #undef CAT_AF_C_NAMES_MAKER
 #undef CAT_AF_C_NAMES_SETTER
@@ -348,7 +348,7 @@ namespace {
     // then a tone rising 0.5 dB a hop, which the guard strikes at, and the guard cleared after 500.
     // The same feed every call, and after each event the same guard reading, which shows it acted.
     //
-    // @relation(CAT-CAPI-007, CAT-CAPI-011, scope=function)
+    // @relation(CAT-CAPI-007, CAT-CAPI-012, scope=function)
     TEST(capi, AnEventIsItsStagesEventBitForBit) {
         const flushing_as_built flushing;
         entry_memory            m(cat_af_c_feedback_layout);
@@ -510,15 +510,15 @@ namespace {
     }
         CAT_AF_C_MANIFEST(CAT_AF_C_TEST_RUN_CHAIN, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
                           CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
-                          CATENAE_C_SKIP)
+                          CATENAE_C_SKIP, CATENAE_C_SKIP)
         std::size_t rows = 0;
         CAT_AF_C_MANIFEST(CAT_AF_C_TEST_COUNT, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
                           CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
-                          CATENAE_C_SKIP)
+                          CATENAE_C_SKIP, CATENAE_C_SKIP)
         EXPECT_EQ(held.size(), rows); // each entry's name its own
         CAT_AF_C_MANIFEST(CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
                           CAT_AF_C_TEST_READ, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP, CATENAE_C_SKIP,
-                          CATENAE_C_SKIP)
+                          CATENAE_C_SKIP, CATENAE_C_SKIP)
 #undef CAT_AF_C_TEST_RUN_CHAIN
 #undef CAT_AF_C_TEST_COUNT
 #undef CAT_AF_C_TEST_READ
