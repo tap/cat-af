@@ -20,7 +20,21 @@ only with `-DCAT_AF_BUILD_CLAIMS=ON`; 22 compile-fail cases and four link cases;
 49956456973 on `AEC`, the host's equal here to the instruction (`bench/README.md`); and CI on every
 leg at both levels with a nightly against catenae's `main` and the claims. **AF2**, the C ABI's
 sections, the notebooks, the guide's pages and the probes, comes after catenae's CB7 (`PLAN.md`
-A12).
+A12). Its first part is written: the C ABI under the prefix `cat_af_c_` (`capi/`: the manifest
+`cat_af_manifest.h` with the sections `echo` and `feedback` moved from `AEC`, the feedback loop's
+guard driven by rows of the twelfth kind, `E`, its events; the header `cat_af_c.h`, the export
+list, the build, and catenae's `capi/catenae_c.cpp` compiled for this manifest), its battery and C11
+consumer (`tests/capi/`, label `capi`); and the notebooks `echo` and `feedback` (`notebooks/`,
+through the bridge `cat_af_py.py` over catenae's `catenae_py.py`), executed against the shared
+target, their figures in `guide/src/figures/`, which CI's notebooks job executes again and compares.
+Its second part is written too: the probe sets `canceller`, `echo` and `feedback` (`bench/probe/`),
+moved from `AEC`, measured on the five QEMU keys by catenae's `scripts/ceilings.py measure --root .`
+from `workshop.toml`'s `[ceilings]` against `bench/ceilings.json`, and on the four Arm keys the link
+gate (`-L link_gate`), each probe linking no software double and no allocator. And its third: the
+guide (`guide/src/`: About, Echo and Feedback, moved from `AEC`, and the Glossary, which prints
+`docs/glossary.md`'s rows), the reference's `docs/Doxyfile` and `docs/reference.md`, and the site
+built by catenae's `scripts/build_site.sh` (`.github/workflows/docs.yml`). The ceilings are copied
+from AF2's first Bench run, 50450768727.
 
 ## How to work here
 
@@ -59,6 +73,20 @@ cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DCAT_AF_BUILD_TESTS=OFF -D
 cmake --build build-bench
 python3 ../catenae/scripts/icount.py --key host --build-dir build-bench/bench --prefix cat_af_icount_ \
       --baselines bench/baselines.json          # valgrind on PATH; a QEMU key takes --plugin
+
+pip install -r ../catenae/notebooks/requirements.txt    # the notebooks' pinned environment, with fonts-inter
+python3 ../catenae/scripts/notebooks.py --root . check   # each re-executed against build/capi
+python3 ../catenae/scripts/notebooks.py --root . execute NAME   # after a change a notebook measures
+
+cmake -S . -B build-size -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_TOOLCHAIN_FILE=../catenae/cmake/arm-cortex-m4-mps2.cmake \
+      -DCATENAE_M4_FPU=ON -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_EXAMPLES=OFF -DCAT_AF_BUILD_CAPI=OFF \
+      -DCAT_AF_BUILD_BENCH=ON
+cmake --build build-size
+python3 ../catenae/scripts/ceilings.py measure --root . --key m4f --build-dir build-size
+ctest --test-dir build-size -L link_gate         # the probes: no software double, no allocator
+
+CATENAE_TESTS="$(cat build/cat_af_test_images.txt)" ../catenae/scripts/build_site.sh .   # the site:
+                                                  # doxygen, mdbook 0.4.40, StrictDoc at catenae's pin
 
 C=../catenae/scripts
 python3 $C/check_guards.py --root .
