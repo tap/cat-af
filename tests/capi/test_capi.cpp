@@ -232,7 +232,11 @@ namespace {
                                                  &written),
                       CATENAE_C_OK);
             ASSERT_EQ(chain.process(*mem, catenae::span<const float>(in), catenae::span<float>(direct)), written);
-            ASSERT_EQ(std::memcmp(via_c.data(), direct.data(), written * sizeof(float)), 0) << call;
+            // A call before the first hop writes nothing, and an empty vector's data() may be null,
+            // which memcmp may not take even for no bytes.
+            if (written != 0) {
+                ASSERT_EQ(std::memcmp(via_c.data(), direct.data(), written * sizeof(float)), 0) << call;
+            }
             total += written;
         }
         EXPECT_GE(total, std::size_t{64 * 64 - 256}); // all but a hop's frames are out
