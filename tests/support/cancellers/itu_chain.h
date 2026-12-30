@@ -242,9 +242,11 @@ namespace cat_af_test {
 
 
             /// The chain of geometry (Hop, Partitions), or its canceller alone.
-            template <typename S, typename Core, std::size_t Hop, std::size_t Partitions, bool Suppressed>
+            template <typename S, typename Core, std::size_t Hop, std::size_t Partitions, bool Suppressed,
+                      cat_af::kalman_policy Policy = cat_af::kalman_policy::bounded>
             class chain_of final : public any_chain<S, Core> {
-                using canceller_t  = cat_af::canceller<S, 1, 1, Hop, Partitions, Core>;
+                using canceller_t  = cat_af::canceller<S, 1, 1, Hop, Partitions, Core, cat_af::no_prewhitening,
+                                                       cat_af::no_guard, 2, Policy>;
                 using suppressor_t = cat_af::residual_suppressor<S, 1, 1, Hop, 8>;
                 static canceller_t make_canceller(const chain_numbers<S, Core>& n) {
                     return canceller_t{canceller_t::design_type::from_table(n.canceller)};

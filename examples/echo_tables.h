@@ -29,7 +29,8 @@ namespace example {
     using echo_canceller_48k = cat_af::canceller<float, 1, 1, echo_hop, 8>;
 
     /// The canceller at 16 kHz: 4 partitions, 1024 taps or 64 ms of room.
-    using echo_canceller_16k = cat_af::canceller<float, 1, 1, echo_hop, 4>;
+    using echo_canceller_16k = cat_af::canceller<float, 1, 1, echo_hop, 4, cat_af::kalman, cat_af::no_prewhitening,
+                                                 cat_af::no_guard, 2, cat_af::kalman_policy::normalized>;
 
     /// The suppressor behind either, its noise floor read over 8 hops.
     using echo_suppressor = cat_af::residual_suppressor<float, 1, 1, echo_hop, 8>;

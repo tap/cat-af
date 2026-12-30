@@ -536,6 +536,58 @@ namespace {
         EXPECT_LT(r.microphones[0].uncertainty, sample(1)) << "the variance falls as the filter learns";
     }
 
+    // @relation(CAF-CANCELLER-068, scope=function)
+    TYPED_TEST(canceller_formats, NormalizedEchoLimitsBothModelsAndRequiresCancellation) {
+        using sample  = TypeParam;
+        using stage_t = cat_af::canceller<sample, 1, 1, 128, 16, cat_af::kalman, cat_af::no_prewhitening,
+                                          cat_af::no_guard, 2, cat_af::kalman_policy::normalized>;
+        const auto c  = stage_t::from_spec(stage_t::spec_type::echo(sample(16000)));
+        ASSERT_TRUE(c.has_value());
+        memory<stage_t>     m(*c);
+        std::vector<sample> in(256, sample(0));
+        std::vector<sample> signs(128, sample(1));
+        for (std::size_t width = 1; width < 128; width *= 2) {
+            for (std::size_t j = 0; j < width; ++j)
+                signs[width + j] = j < width / 2 || width == 1 ? signs[j] : -signs[j];
+        }
+        in[0] = sample(0.05);
+        for (std::size_t j = 0; j < 128; ++j)
+            in[2 * j + 1] = sample(0.005) * signs[j];
+        run_in(*c, m, in, 128);
+        EXPECT_EQ(m.state->guard.projections, 2u);
+        for (std::size_t j = 0; j < 128; ++j) {
+            in[2 * j]     = sample(0.1) * signs[127 - j];
+            in[2 * j + 1] = sample(0);
+        }
+        const auto out = run_in(*c, m, in, 128);
+        EXPECT_NEAR(out[3 * 127 + 2], 0.8, 0.0001);
+        EXPECT_NEAR(m.workspace->estimate[127], 0.8, 0.0001);
+        EXPECT_FALSE(m.state->counters[0].latched);
+        c->reset(*m.state);
+        EXPECT_EQ(m.state->guard.projections, 0u);
+        // A wrong-sign estimate with the right power is not evidence of convergence.
+        for (auto& z : m.state->filter)
+            z = {sample(0), sample(0)};
+        for (std::size_t i = 0; i < 129; ++i)
+            m.state->filter[i].re = sample(-1);
+        auto table  = c->design().numbers();
+        table.adapt = false;
+        const stage_t frozen{stage_t::design_type::from_table(table)};
+        std::fill(in.begin(), in.end(), sample(0));
+        in[0] = in[1] = sample(0.1);
+        for (std::size_t i = 0; i < 25; ++i)
+            run_in(frozen, m, in, 128);
+        EXPECT_NEAR(m.state->counters[0].explained, 1.0, 0.0001);
+        EXPECT_FALSE(m.state->counters[0].latched);
+        for (std::size_t i = 0; i < 129; ++i)
+            m.state->filter[i].re = sample(1);
+        for (std::size_t i = 0; i < 19; ++i)
+            run_in(frozen, m, in, 128);
+        EXPECT_FALSE(m.state->counters[0].latched);
+        run_in(frozen, m, in, 128);
+        EXPECT_TRUE(m.state->counters[0].latched);
+    }
+
     // Both references see the same denominator. Check the gain, both variance
     // downdates and the covariance in a bin with a known weak input.
     // @relation(CAF-CANCELLER-067, scope=function)

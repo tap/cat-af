@@ -1206,12 +1206,33 @@ class canceller {
         detail::canceller_counters<real>& c          = st.counters[m];
         const bool                        shadowed   = ShadowPartitions > 0 && n.rescue_drop_ratio > real(0);
         real                              main_power = real(0);
-        if (shadowed) {
+        if (shadowed || k_normalized)
             main_power = detail::canceller_energy(ws.residual.data(), Hop);
+        if (shadowed) {
             shadow_hop(st, ws, m, frozen);
         }
         // The latch, then the drop rescue, then the shadow rescue, as MuTap's chain orders them.
-        latch(c);
+        if constexpr (k_normalized) {
+            // Estimate power alone can be large even while the model diverges.
+            // Require actual cancellation over excited hops. A short pause
+            // decays confidence instead of certifying convergence in silence.
+            if (!c.latched) {
+                const real reference = detail::canceller_energy_strided(st.held.data(), Hop, k_in);
+                const real mic       = detail::canceller_energy_strided(st.held.data() + Refs, Hop, k_in);
+                const bool excited   = reference > real(Hop) * real(1e-8) && mic > real(Hop) * real(1e-10);
+                const bool plausible = c.explained > real(0.5) && c.explained < real(2);
+                if (excited && plausible && main_power < mic * (real(1) - n.converge_ratio)) {
+                    c.latched = ++c.converge_count >= n.converge_hold;
+                }
+                else if (excited || main_power > mic) {
+                    c.converge_count = 0;
+                }
+                else if (c.converge_count > 0)
+                    --c.converge_count;
+            }
+        }
+        else
+            latch(c);
         drop_rescue(st, m, active);
         if (shadowed) {
             shadow_rescue(st, ws, m, main_power, active);

@@ -128,7 +128,7 @@ its state's layout.
 UID: CAF-CANCELLER-007
 TITLE: The latch
 KIND: Promise
-WHEN: A Kalman canceller's microphone's explained ratio has been above the design's ``converge_ratio`` for ``converge_hold`` hops in a row.
+WHEN: Outside the normalized policy, a Kalman canceller's microphone's explained ratio has been above the design's ``converge_ratio`` for ``converge_hold`` hops in a row.
 THEN: >>>
 That microphone is latched, and stays latched until reset. On MuTap's corpus with
 ``canceller_spec::echo(48000)`` at hop 256 it latches at hop 99.
@@ -1024,13 +1024,15 @@ UID: CAF-CANCELLER-056
 TITLE: The notch at a hop of 8 ms
 KIND: Limit
 WHEN: >>>
-The Kalman canceller alone at its echo preset, in double at 16 kHz, hop 128 over the cabin's 1024
+The original MuTap update and the bounded Kalman update at the echo preset, in double at 16 kHz, hop 128 over the cabin's 1024
 taps, runs 12 periods of the CSS at -16 dBm0 from reset; or the same with the novelty discount off
 and no decay of the prior.
 <<<
 THEN: >>>
-Its echo return loss is 15.67 dB by 0.6 s and 48.33 by 3 s, at least 12 and 40; without the
-discount and the decay it is 8.76 by 0.6 s, at most 15.
+Both updates reach at least 12 dB by 0.6 s and 40 dB by 3 s. The MuTap reference reaches
+15.67 and 48.33 dB. Without the discount and decay its return loss is at most 15 dB at 0.6 s.
+The bounded update improves the same negative control to 17.37 dB on the host. At 0.6 s
+the discount and decay must improve on that control by at least 6 dB.
 <<<
 RATIONALE: >>>
 The CSS's voiced segment is a comb of 329 Hz that a segment of 8 ms resolves; the diagonal core
@@ -1268,7 +1270,7 @@ UID: CAF-CANCELLER-067
 TITLE: A weak reference at onset
 KIND: Limit
 WHEN: >>>
-The constrained Kalman echo preset at 16 kHz runs with one microphone and one reference, in
+With the bounded or normalized policy, the constrained Kalman echo preset at 16 kHz runs with one microphone and one reference, in
 partitions of 128 frames (16 partitions) or 256 frames (4 partitions). At reset a local impulse
 of 0.1 coincides with a reference impulse of either sign at 2 to the power -15 or -34. The next
 hop starts with a reference impulse of 0.1. Variants put a near-null in the reference or a null
@@ -1299,4 +1301,29 @@ The second limits a correction to four before the time constraint. A local impul
 followed by a render impulse of 0.1 can therefore produce at most 0.4 through that one direct
 tap from reset in exact arithmetic. The full prediction sums earlier updates, taps, partitions
 and references.
+<<<
+
+[REQUIREMENT]
+UID: CAF-CANCELLER-068
+TITLE: Combined path gain and evidence of convergence
+KIND: Limit
+WHEN: >>>
+The normalized mono Kalman filter at 16 kHz and hop 128 starts with a render impulse of
+0.05 and a microphone sequence of 128 signs at 0.005. The render then plays the signs
+in reverse at 0.1. A separate frozen test substitutes an inverted unit path, then the
+correct unit path, under sustained excitation.
+<<<
+THEN: >>>
+The main and shadow impulse responses each have an absolute tap sum of at most eight
+in exact arithmetic after adaptation. The aligned predictions peak at 0.8 to within
+0.0001. The inverted model does not latch. The correct one latches after 20 hops.
+<<<
+RATIONALE: >>>
+With reference and microphone bounded by 0.1, the triangle inequality leaves 0.1 of
+residual headroom. The normalized policy requires a time-constrained update. Under
+excitation it qualifies a hop only when the estimated to microphone power ratio is
+between 0.5 and 2 and the residual removes more than the design's converge_ratio
+fraction of microphone power. The render and microphone mean squares must exceed
+1e-8 and 1e-10. An unexcited hop loses one count, a power increase or a failed
+excited hop clears the count. The latch remains set until reset.
 <<<
