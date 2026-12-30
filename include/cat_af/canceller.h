@@ -215,12 +215,23 @@ namespace detail {
 CAT_AF_BEGIN_FFT_NAMESPACE
 
 
+/// The original MuTap update is retained for numerical comparisons only.
+/// Normalized mono echo processing additionally budgets the sum of absolute taps.
+enum class kalman_policy { mutap_reference, bounded, normalized };
+
 /// An adaptive canceller of the paths from `Refs` references to `Mics` microphones over a
 /// filter of `Partitions` hops of `Hop` frames, by the Kalman core or by NLMS.
 template <typename S, std::size_t Refs, std::size_t Mics, std::size_t Hop, std::size_t Partitions,
           typename Core = kalman, typename Prewhitening = no_prewhitening, typename Guard = no_guard,
-          std::size_t ShadowPartitions = (Partitions < 2 ? Partitions : 2)>
+          std::size_t   ShadowPartitions = (Partitions < 2 ? Partitions : 2),
+          kalman_policy Policy           = kalman_policy::bounded>
 class canceller {
+    static constexpr bool k_normalized = Policy == kalman_policy::normalized;
+    static_assert(!k_normalized
+                      || (Refs == 1 && Mics == 1 && std::is_same<Core, kalman>::value
+                          && std::is_same<Guard, no_guard>::value
+                          && std::is_same<Prewhitening, no_prewhitening>::value),
+                  "cat_af: normalized echo processing requires a raw mono Kalman filter");
     static_assert(Refs >= 1 && Mics >= 1, "cat_af: a canceller has a reference and a microphone at least");
     static_assert(Hop >= 16 && Hop <= 2048 && (Hop & (Hop - 1)) == 0,
                   "cat_af: a canceller's hop is a power of two from 16 to 2048, so that every back end "
@@ -313,6 +324,10 @@ class canceller {
     static constexpr bool           has_exact_latency = false;                             ///< a path of any phase
     static constexpr catenae::ratio exact_latency{0, 1};                                   ///< none stated
 
+    struct normalization {
+        std::uint32_t projections; ///< L1 reductions across the main and shadow banks
+    };
+
     /// What one instance remembers.
     struct state {
         std::array<value_type, k_in * Hop>                held;     ///< this hop's frames so far, interleaved
@@ -337,14 +352,15 @@ class canceller {
         std::array<real, k_pitch_ring>         pitch_ring;   ///< speech: each filter's short-term residuals
         std::array<std::uint32_t, k_pitch_at>  pitch_at;     ///< their next slots
         std::array<std::uint32_t, k_rings>     narrowband;   ///< the narrowband guard's count, by ring
-        std::array<detail::canceller_counters<real>, Mics>       counters;  ///< each microphone's latch and rescues
-        real                                                     floor;     ///< the receive tracker's floor
-        real                                                     prior_sum; ///< a microphone's variance summed at reset
-        std::uint64_t                                            hops;      ///< processed since reset
-        std::uint32_t                                            count;     ///< frames in `held`, below Hop
-        std::uint32_t                                            head;      ///< the ring's newest slot
-        std::uint32_t                                            white_head; ///< the prewhitened rings' newest slot
-        typename detail::canceller_guard_state<Guard, Hop>::type guard;      ///< the howl guard's
+        std::array<detail::canceller_counters<real>, Mics> counters;   ///< each microphone's latch and rescues
+        real                                               floor;      ///< the receive tracker's floor
+        real                                               prior_sum;  ///< a microphone's variance summed at reset
+        std::uint64_t                                      hops;       ///< processed since reset
+        std::uint32_t                                      count;      ///< frames in `held`, below Hop
+        std::uint32_t                                      head;       ///< the ring's newest slot
+        std::uint32_t                                      white_head; ///< the prewhitened rings' newest slot
+        std::conditional_t<k_normalized, normalization, typename detail::canceller_guard_state<Guard, Hop>::type>
+            guard; ///< the howl guard's
     };
 
     /// What a call needs.
@@ -397,6 +413,8 @@ class canceller {
         std::fill(st.pitch_at.begin(), st.pitch_at.end(), 0u);
         std::fill(st.narrowband.begin(), st.narrowband.end(), 0u);
         std::fill(st.counters.begin(), st.counters.end(), detail::canceller_counters<real>{});
+        if constexpr (k_normalized)
+            st.guard.projections = 0;
         st.floor      = real(0);
         st.prior_sum  = real(0);
         st.hops       = 0;
@@ -691,16 +709,23 @@ class canceller {
 
     /// The gradient constraint on one partition: back to time through the workspace's frame, its
     /// second half to zero, and forward again.
-    static void constrain(workspace& ws, complex_type* wp) noexcept {
+    static real constrain(workspace& ws, complex_type* wp) noexcept {
         complex_type* const f = ws.frame.data();
         std::copy(wp, wp + k_bins, f);
         inverse(ws);
+        real norm = real(0);
+        if constexpr (k_normalized) {
+            for (std::size_t i = 0; i < k_half; ++i) {
+                norm += (f[i].re < real(0) ? -f[i].re : f[i].re) + (f[i].im < real(0) ? -f[i].im : f[i].im);
+            }
+        }
         for (std::size_t i = k_half; i < Hop; ++i) { // the second half to zero
             f[i] = complex_type{real(0), real(0)};
         }
         f[Hop] = complex_type{real(0), real(0)};
         forward(f, ws);
         std::copy(f, f + k_bins, wp);
+        return norm;
     }
 
     /// The coupled update of two references, after each one's own prediction: each partition's
@@ -719,10 +744,11 @@ class canceller {
         }
         detail::canceller_hold_floor(den, noise, e, Hop, n);
         for (std::size_t p = 0; p < Parts; ++p) {
-            detail::canceller_coupled_correct(
-                w + p * k_bins, w + (Parts + p) * k_bins, variance + p * k_bins, variance + (Parts + p) * k_bins,
-                covariance + p * k_bins, den, spectrum(on, 0, p), spectrum(on, 1, p), e, discount,
-                discount != nullptr ? discount + k_bins : nullptr, Hop, !k_whitened && !k_guarded);
+            detail::canceller_coupled_correct(w + p * k_bins, w + (Parts + p) * k_bins, variance + p * k_bins,
+                                              variance + (Parts + p) * k_bins, covariance + p * k_bins, den,
+                                              spectrum(on, 0, p), spectrum(on, 1, p), e, discount,
+                                              discount != nullptr ? discount + k_bins : nullptr, Hop,
+                                              Policy != kalman_policy::mutap_reference && !k_whitened && !k_guarded);
         }
         if (n.constrained) { // each partition's own, so after every correction as between them
             for (std::size_t c = 0; c < Refs * Parts; ++c) {
@@ -739,7 +765,7 @@ class canceller {
     template <std::size_t Parts, bool Coupled = false>
     static real filter_hop(const pair& on, workspace& ws, complex_type* w, real* variance, real* noise, real transition,
                            bool adapting, const real* discount, const canceller_numbers<real>& n,
-                           complex_type* covariance = nullptr) noexcept {
+                           complex_type* covariance = nullptr, std::uint32_t* projected = nullptr) noexcept {
         estimate<Parts>(on, ws, w);
         if (!adapting) {
             return detail::canceller_energy(ws.residual.data(), Hop);
@@ -760,14 +786,27 @@ class canceller {
             detail::canceller_smooth_noise(noise, e, Hop, n.noise_smoothing);
             return e[0].re;
         }
+        real norm = real(0);
         for (std::size_t r = 0; r < Refs; ++r) {
             for (std::size_t p = 0; p < Parts; ++p) {
                 complex_type* const wp = w + (r * Parts + p) * k_bins;
                 detail::canceller_correct(wp, variance + (r * Parts + p) * k_bins, ws.denominator.data(),
                                           spectrum(on, r, p), e, discount != nullptr ? discount + r * k_bins : nullptr,
-                                          Hop, !k_whitened && !k_guarded);
-                if (n.constrained) {
-                    constrain(ws, wp);
+                                          Hop, Policy != kalman_policy::mutap_reference && !k_whitened && !k_guarded);
+                if (k_normalized || n.constrained) {
+                    norm += constrain(ws, wp);
+                }
+            }
+        }
+        // Bound the complete model. For |render| <= 0.1, eight leaves
+        // 0.2 headroom for rounding and the microphone in the residual.
+        if constexpr (k_normalized) {
+            if (norm > real(8)) {
+                ++*projected;
+                const real scale = real(8) / norm;
+                for (std::size_t i = 0; i < Parts * k_bins; ++i) {
+                    w[i].re *= scale;
+                    w[i].im *= scale;
                 }
             }
         }
@@ -995,6 +1034,13 @@ class canceller {
         }
     }
 
+    static std::uint32_t* projection_count(state& st) noexcept {
+        if constexpr (k_normalized)
+            return &st.guard.projections;
+        else
+            return nullptr;
+    }
+
     /// One microphone's hop: its filter, its outputs, and the Kalman core's shadow, latch and
     /// rescues.
     void microphone(state& st, workspace& ws, std::size_t m, bool frozen, bool active, real mean,
@@ -1004,9 +1050,10 @@ class canceller {
         if constexpr (k_kalman) {
             const canceller_numbers<real>& n = m_design.numbers();
             static_cast<void>(mean);
-            tested = filter_hop<Partitions, k_coupled>(
-                raw(st, m), ws, st.filter.data() + m * k_cells * k_bins, st.variance.data() + m * k_cells * k_bins,
-                st.noise.data() + m * k_bins, n.transition, !frozen, discount(st, 0), n, covariance(st, m));
+            tested = filter_hop<Partitions, k_coupled>(raw(st, m), ws, st.filter.data() + m * k_cells * k_bins,
+                                                       st.variance.data() + m * k_cells * k_bins,
+                                                       st.noise.data() + m * k_bins, n.transition, !frozen,
+                                                       discount(st, 0), n, covariance(st, m), projection_count(st));
         }
         else {
             tested = nlms_hop(st, ws, raw(st, m), 0, m, !frozen, mean);
@@ -1258,7 +1305,7 @@ class canceller {
             static_cast<void>(filter_hop<ShadowPartitions>(
                 raw(st, m), ws, st.shadow.filter.data() + m * k_shadows * k_bins,
                 st.shadow.variance.data() + m * k_shadows * k_bins, st.shadow_noise.data() + m * k_bins,
-                n.shadow_transition, !frozen, shadowed, n));
+                n.shadow_transition, !frozen, shadowed, n, nullptr, projection_count(st)));
         }
         else {
             static_cast<void>(st);
@@ -1289,15 +1336,17 @@ CAT_AF_END_NAMESPACE
 namespace catenae {
 
     template <typename S, std::size_t Refs, std::size_t Mics, std::size_t Hop, std::size_t Partitions, typename Core,
-              typename Prewhitening, typename Guard, std::size_t ShadowPartitions>
-    struct is_stage<cat_af::canceller<S, Refs, Mics, Hop, Partitions, Core, Prewhitening, Guard, ShadowPartitions>>
+              typename Prewhitening, typename Guard, std::size_t ShadowPartitions, cat_af::kalman_policy Policy>
+    struct is_stage<
+        cat_af::canceller<S, Refs, Mics, Hop, Partitions, Core, Prewhitening, Guard, ShadowPartitions, Policy>>
     : std::true_type {};
 
     /// A canceller with a howl guard holds the guard's policy, thresholds and detector in its design, and
     /// is exempt from the limit of 512 bytes as a holder is.
     template <typename S, std::size_t Refs, std::size_t Mics, std::size_t Hop, std::size_t Partitions, typename Core,
-              typename Prewhitening, typename Guard, std::size_t ShadowPartitions>
-    struct is_chain<cat_af::canceller<S, Refs, Mics, Hop, Partitions, Core, Prewhitening, Guard, ShadowPartitions>>
+              typename Prewhitening, typename Guard, std::size_t ShadowPartitions, cat_af::kalman_policy Policy>
+    struct is_chain<
+        cat_af::canceller<S, Refs, Mics, Hop, Partitions, Core, Prewhitening, Guard, ShadowPartitions, Policy>>
     : std::integral_constant<bool, !std::is_same<Guard, cat_af::no_guard>::value> {};
 
 } // namespace catenae
