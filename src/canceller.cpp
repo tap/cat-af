@@ -184,6 +184,31 @@ namespace detail {
             return psi_eff + n.regularization;
         }
 
+        template <typename T>
+        T squared(T re, T im) noexcept {
+            return re * re + im * im;
+        }
+
+        // Let b be the gain numerator, P the predicted variance and D the innovation
+        // power. Since |b|^2 <= P D, using at least P/6400 bounds the gain by 80.
+        // Also use at least |b E|^2/(16 D) to bound the correction by four. A large
+        // proposed change then shrinks smoothly and the filter can still learn.
+        template <typename T>
+        T correction_power(T d, T p, T numerator, T error) noexcept {
+            constexpr T k_inverse = T(1) / T(6400);
+            const T     floor     = std::max(d, p * k_inverse);
+            const T     step      = numerator * (error * T(0.0625));
+            return step > floor * d ? step / d : floor;
+        }
+
+        template <typename T>
+        T diagonal_power(T d, T p, const catenae::complex<T>& u, const catenae::complex<T>& e, bool limit) noexcept {
+            if (!limit) {
+                return d;
+            }
+            return correction_power(d, p, squared(p * u.re, p * u.im), squared(e.re, e.im));
+        }
+
     } // namespace
 
     template <typename T>
@@ -218,21 +243,21 @@ namespace detail {
     template <typename T>
     CAT_AF_CANCELLER_SCALAR void canceller_correct(catenae::complex<T>* w, T* variance, const T* denominator,
                                                    const catenae::complex<T>* u, const catenae::complex<T>* error,
-                                                   const T* discount, std::size_t half) noexcept {
+                                                   const T* discount, std::size_t half, bool limit) noexcept {
         {
-            const T g  = variance[0] / denominator[0];
+            const T g  = variance[0] / diagonal_power(denominator[0], variance[0], u[0], error[0], limit);
             const T nu = discount != nullptr ? discount[0] : T(1);
             w[0].re += g * u[0].re * error[0].re;
             variance[0] *= T(1) - T(0.5) * g * u[0].re * u[0].re * nu;
         }
         {
-            const T g  = variance[half] / denominator[half];
+            const T g = variance[half] / diagonal_power(denominator[half], variance[half], u[half], error[half], limit);
             const T nu = discount != nullptr ? discount[half] : T(1);
             w[half].re += g * u[half].re * error[half].re;
             variance[half] *= T(1) - T(0.5) * g * u[half].re * u[half].re * nu;
         }
         for (std::size_t k = 1; k < half; ++k) {
-            const T g  = variance[k] / denominator[k];
+            const T g  = variance[k] / diagonal_power(denominator[k], variance[k], u[k], error[k], limit);
             const T ur = u[k].re;
             const T ui = u[k].im;
             const T er = error[k].re;
@@ -325,6 +350,30 @@ namespace detail {
             }
         }
 
+        // A coupled pair uses one denominator for both gains and the covariance.
+        // The same bound holds for each diagonal variance by positive semidefiniteness.
+        // A silent, uncorrelated reference must not change the other reference's gain.
+        template <typename T>
+        T coupled_power(T d, T p0, T p1, const catenae::complex<T>& u0, const catenae::complex<T>& u1,
+                        const catenae::complex<T>& c, const catenae::complex<T>& e, bool limit) noexcept {
+            if (!limit) {
+                return d;
+            }
+            if (is_zero(c.re) && is_zero(c.im)) {
+                const bool silent0 = is_zero(u0.re) && is_zero(u0.im);
+                const bool silent1 = is_zero(u1.re) && is_zero(u1.im);
+                if (silent0 != silent1) {
+                    return silent0 ? diagonal_power(d, p1, u1, e, true) : diagonal_power(d, p0, u0, e, true);
+                }
+            }
+            // P conj(U), including each reference's cross term.
+            const T b0 =
+                squared(p0 * u0.re + (c.re * u1.re + c.im * u1.im), -p0 * u0.im + (c.im * u1.re - c.re * u1.im));
+            const T b1 =
+                squared(p1 * u1.re + (c.re * u0.re - c.im * u0.im), -p1 * u1.im - (c.re * u0.im + c.im * u0.re));
+            return correction_power(d, std::max(p0, p1), std::max(b0, b1), squared(e.re, e.im));
+        }
+
     } // namespace
 
     template <typename T>
@@ -332,12 +381,12 @@ namespace detail {
     canceller_coupled_correct(catenae::complex<T>* w0, catenae::complex<T>* w1, T* variance0, T* variance1,
                               catenae::complex<T>* covariance, const T* denominator, const catenae::complex<T>* u0,
                               const catenae::complex<T>* u1, const catenae::complex<T>* error, const T* discount0,
-                              const T* discount1, std::size_t half) noexcept {
+                              const T* discount1, std::size_t half, bool limit) noexcept {
         for (const std::size_t k : {std::size_t{0}, half}) { // DC and Nyquist: real
             const T p0  = variance0[k];
             const T p1  = variance1[k];
             const T c   = covariance[k].re;
-            const T d   = denominator[k];
+            const T d   = coupled_power(denominator[k], p0, p1, u0[k], u1[k], covariance[k], error[k], limit);
             const T nu  = least_discount(discount0, discount1, k);
             const T u0r = u0[k].re;
             const T u1r = u1[k].re;
@@ -374,7 +423,7 @@ namespace detail {
             const T p1  = variance1[k];
             const T c0  = covariance[k].re;
             const T c1  = covariance[k].im;
-            const T d   = denominator[k];
+            const T d   = coupled_power(denominator[k], p0, p1, u0[k], u1[k], covariance[k], error[k], limit);
             const T nu  = least_discount(discount0, discount1, k);
             const T u0r = u0[k].re;
             const T u0i = u0[k].im;
@@ -622,7 +671,7 @@ namespace detail {
     template void canceller_predict<T>(T*, T*, const catenae::complex<T>*, const catenae::complex<T>*, std::size_t, T, \
                                        T) noexcept;                                                                    \
     template void canceller_correct<T>(catenae::complex<T>*, T*, const T*, const catenae::complex<T>*,                 \
-                                       const catenae::complex<T>*, const T*, std::size_t) noexcept;                    \
+                                       const catenae::complex<T>*, const T*, std::size_t, bool) noexcept;              \
     template void canceller_coupled_predict<T>(catenae::complex<T>*, T*, const catenae::complex<T>*,                   \
                                                const catenae::complex<T>*, std::size_t, T) noexcept;                   \
     template void canceller_hold_floor<T>(T*, const T*, const catenae::complex<T>*, std::size_t,                       \
@@ -630,7 +679,7 @@ namespace detail {
     template void canceller_coupled_correct<T>(catenae::complex<T>*, catenae::complex<T>*, T*, T*,                     \
                                                catenae::complex<T>*, const T*, const catenae::complex<T>*,             \
                                                const catenae::complex<T>*, const catenae::complex<T>*, const T*,       \
-                                               const T*, std::size_t) noexcept;                                        \
+                                               const T*, std::size_t, bool) noexcept;                                  \
     template void canceller_smooth_noise<T>(T*, const catenae::complex<T>*, std::size_t, T) noexcept;                  \
     template bool canceller_receive<T>(T&, T, T) noexcept;                                                             \
     template void canceller_smooth_power<T>(T&, T, T) noexcept;                                                        \

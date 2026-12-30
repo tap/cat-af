@@ -191,6 +191,36 @@ namespace {
         EXPECT_NE(build.find(CATENAE_FLUSH_TO_ZERO ? " ftz=1" : " ftz=0"), std::string::npos) << build;
     }
 
+    // Numerical test only. A weak first reference used to produce an unsafe burst on the send.
+    // @relation(CAF-CANCELLER-067, scope=function)
+    TEST(capi, TheEchoSendStaysInRangeAfterAWeakFirstReference) {
+        const flushing_as_built flushing;
+        entry_memory            m(cat_af_c_echo_path_layout);
+        const auto&             l = m.l;
+        ASSERT_EQ(cat_af_c_echo_path_configuration_copy(m.c(), l.configuration_size), CATENAE_C_OK);
+        for (const float sign : {-1.0f, 1.0f}) {
+            for (int exponent = -24; exponent <= -8; ++exponent) {
+                ASSERT_EQ(cat_af_c_echo_path_init(m.c(), l.configuration_size, m.s(), l.state_size), CATENAE_C_OK);
+                std::vector<float> in(2 * 2048, 0.0f);
+                in[0]                   = std::ldexp(sign, exponent);
+                in[1]                   = 0.1f;
+                in[2 * 256]             = 0.1f;
+                in[2 * 160 + 1]         = 0.5f * in[0];
+                in[2 * (256 + 160) + 1] = 0.05f;
+                std::vector<float> send(2048);
+                std::size_t        written = 0;
+                ASSERT_EQ(cat_af_c_echo_path_process(m.c(), l.configuration_size, m.s(), l.state_size, m.w(),
+                                                     l.workspace_size, in.data(), in.size(), send.data(), send.size(),
+                                                     &written),
+                          CATENAE_C_OK);
+                ASSERT_EQ(written, send.size());
+                for (const float y : send) {
+                    ASSERT_LE(std::abs(y), 1.0f) << "exponent " << exponent;
+                }
+            }
+        }
+    }
+
     // The call's echo path at 16 kHz, through the C ABI and directly: the far end noise and the
     // microphone its echo, half as loud and 40 frames late, with a talker of its own; the same send
     // every call, and the same readings and estimate of the path after.

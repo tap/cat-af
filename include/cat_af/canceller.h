@@ -12,7 +12,8 @@
 /// frequency-domain Kalman filter (Enzner and Vary, Signal Processing 86(6), 2006): per bin and
 /// partition a variance P, predicted by A^2 P + (1 - A^2) |W|^2, a gain P over the innovation's
 /// power, and W moved by the gain times conj(U) E; with MuTap's near-end spectrum, transient floor,
-/// novelty discount, decay prior and narrowband guard, and its chain's latch and rescues, which
+/// novelty discount, decay prior and narrowband guard. Without prewhitening or a howl guard
+/// the innovation power has a variance-dependent floor, also in the shadow. The latch and rescues
 /// lift P to its prior once when the path it learned is gone (the explained ratio held above the
 /// design's, then receive-active hops that explain more than the microphone holds, or a shadow
 /// of `ShadowPartitions` partitions that cancels better). Over several references each reference's
@@ -67,11 +68,11 @@
 /// references, the guard and the discount on two far ends, a stereo far end unidentified    | |            | by the
 /// Kalman core; the coupled core's on a stereo far end, two far ends and alike references     |
 ///
-/// Its requirements, @reqref{CAF-CANCELLER-001} to @reqref{CAF-CANCELLER-066}, are in
+/// Its requirements, @reqref{CAF-CANCELLER-001} to @reqref{CAF-CANCELLER-067}, are in
 /// `requirements/canceller.sdoc`, its limits @reqref{CAF-CANCELLER-012} to @reqref{CAF-CANCELLER-016},
 /// @reqref{CAF-CANCELLER-022} to @reqref{CAF-CANCELLER-027}, @reqref{CAF-CANCELLER-030} to
 /// @reqref{CAF-CANCELLER-045}, @reqref{CAF-CANCELLER-050}, @reqref{CAF-CANCELLER-053} to
-/// @reqref{CAF-CANCELLER-059} and @reqref{CAF-CANCELLER-063} to @reqref{CAF-CANCELLER-066}.
+/// @reqref{CAF-CANCELLER-059} and @reqref{CAF-CANCELLER-063} to @reqref{CAF-CANCELLER-067}.
 //
 // Copyright 2026 Timothy Place
 
@@ -718,10 +719,10 @@ class canceller {
         }
         detail::canceller_hold_floor(den, noise, e, Hop, n);
         for (std::size_t p = 0; p < Parts; ++p) {
-            detail::canceller_coupled_correct(w + p * k_bins, w + (Parts + p) * k_bins, variance + p * k_bins,
-                                              variance + (Parts + p) * k_bins, covariance + p * k_bins, den,
-                                              spectrum(on, 0, p), spectrum(on, 1, p), e, discount,
-                                              discount != nullptr ? discount + k_bins : nullptr, Hop);
+            detail::canceller_coupled_correct(
+                w + p * k_bins, w + (Parts + p) * k_bins, variance + p * k_bins, variance + (Parts + p) * k_bins,
+                covariance + p * k_bins, den, spectrum(on, 0, p), spectrum(on, 1, p), e, discount,
+                discount != nullptr ? discount + k_bins : nullptr, Hop, !k_whitened && !k_guarded);
         }
         if (n.constrained) { // each partition's own, so after every correction as between them
             for (std::size_t c = 0; c < Refs * Parts; ++c) {
@@ -764,7 +765,7 @@ class canceller {
                 complex_type* const wp = w + (r * Parts + p) * k_bins;
                 detail::canceller_correct(wp, variance + (r * Parts + p) * k_bins, ws.denominator.data(),
                                           spectrum(on, r, p), e, discount != nullptr ? discount + r * k_bins : nullptr,
-                                          Hop);
+                                          Hop, !k_whitened && !k_guarded);
                 if (n.constrained) {
                     constrain(ws, wp);
                 }

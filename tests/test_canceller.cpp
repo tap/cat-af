@@ -536,7 +536,122 @@ namespace {
         EXPECT_LT(r.microphones[0].uncertainty, sample(1)) << "the variance falls as the filter learns";
     }
 
+    // Both references see the same denominator. Check the gain, both variance
+    // downdates and the covariance in a bin with a known weak input.
+    // @relation(CAF-CANCELLER-067, scope=function)
+    TYPED_TEST(canceller_formats, AWeakCoupledPairUsesOneInnovationFloor) {
+        using sample       = TypeParam;
+        using stage_t      = cat_af::canceller<sample, 2, 1, 16, 3, cat_af::coupled_kalman>;
+        auto n             = preset_256<sample>();
+        n.narrowband_guard = sample(0);
+        const stage_t       c{stage_t::design_type::from_table(n)};
+        memory<stage_t>     m(c);
+        std::vector<sample> in(3 * 16, sample(0));
+        in[0] = sample(0x1p-10);
+        in[1] = sample(0x1p-11);
+        // At 0.025 the gain floor sets P / D. At 0.1 the correction floor sets it
+        // to 16 (1 + (1/2)^2) / 0.1^2, to within the regularization.
+        for (const bool loud : {false, true}) {
+            c.reset(*m.state);
+            in[2]                  = loud ? sample(0.1) : sample(0.025);
+            const sample g         = loud ? sample(2000) : sample(6400);
+            const sample predicted = n.transition * n.transition * m.state->variance[0];
+            const sample half      = sample(0.5) * g;
+            const auto   out       = run_in(c, m, in, 16);
+            ASSERT_EQ(out.size(), 4u * 16u);
+            EXPECT_EQ(out[2], in[2]);
+            for (std::size_t r = 0; r < 2; ++r) {
+                const std::size_t at = r * 3 * 17;
+                EXPECT_NEAR(m.state->filter[at].re, g * in[r] * in[2], 1e-5);
+                EXPECT_NEAR(m.state->variance[at], predicted * (sample(1) - half * in[r] * in[r]), 1e-5);
+            }
+            EXPECT_NEAR(m.state->cross[0].re, -predicted * half * in[0] * in[1], 1e-6);
+            EXPECT_GT(m.state->noise[0], sample(0));
+        }
+    }
+
 #if CAT_AF_TEST_CANCELLER_LONG // a long check: the M55's legs run it under QEMU
+    // A weak render under a local transient must not teach either filter a huge echo path.
+    // Exercise a weak hop, a near-null within a strong hop and a null in the past error.
+    template <typename S, std::size_t H, std::size_t P>
+    void check_startup() {
+        using stage_t = cat_af::canceller<S, 1, 1, H, P>;
+        const auto c  = stage_t::from_spec(stage_t::spec_type::echo(S(16000)));
+        ASSERT_TRUE(c.has_value());
+        memory<stage_t> m(*c);
+        enum class onset { impulse, render_null, local_null, tiny, pulse, alternating, loud };
+        for (const S weak : {S(-0x1p-15), S(0x1p-15)}) {
+            for (const auto scene : {onset::impulse, onset::render_null, onset::local_null, onset::tiny, onset::pulse,
+                                     onset::alternating, onset::loud}) {
+                const bool alternating = scene == onset::alternating;
+                const bool pulse       = alternating || scene == onset::pulse || scene == onset::loud;
+                c->reset(*m.state);
+                std::vector<S> in(2 * H, S(0));
+                if (scene == onset::local_null) {
+                    in[1]     = S(0.05);
+                    in[H + 1] = -in[1];
+                    run_in(*c, m, in, H);
+                    std::fill(in.begin(), in.end(), S(0));
+                }
+                in[0] = weak;
+                in[1] = S(0.1);
+                if (scene == onset::render_null) {
+                    in[0] = S(0.05);
+                    in[H] = weak - in[0];
+                }
+                if (scene == onset::tiny) { // P times the reference power rounds away against regularization in float
+                    in[0] = weak * S(0x1p-19);
+                }
+                if (scene == onset::loud) {
+                    in[0] = weak * S(128);
+                }
+                if (pulse) { // several small taps can add in phase
+                    for (std::size_t i = 0; i < 8; ++i) {
+                        const S level = scene == onset::loud ? S(0.1) : S(2) * weak;
+                        in[2 * i + 1] = alternating && i % 2 != 0 ? -level : level;
+                    }
+                }
+                const auto first = run_in(*c, m, in, H);
+                ASSERT_EQ(first.size(), 3 * H);
+                EXPECT_EQ(first[1], in[1]);
+                if (scene == onset::impulse
+                    || scene == onset::tiny) { // one impulse has the same correction in every bin
+                    EXPECT_LE(std::abs(m.state->filter[0].re), S(1));
+                    EXPECT_LE(std::abs(m.state->shadow.filter[0].re), S(1));
+                }
+                const std::size_t bin = alternating ? H : 0;
+                EXPECT_GT(m.state->noise[bin], S(0));
+                EXPECT_GT(m.state->shadow_noise[bin], S(0));
+
+                std::fill(in.begin(), in.end(), S(0));
+                const std::size_t width = pulse ? 8u : 1u;
+                for (std::size_t i = 0; i < width; ++i) {
+                    in[2 * i] = alternating && i % 2 != 0 ? S(-0.1) : S(0.1);
+                }
+                const auto next = run_in(*c, m, in, H);
+                ASSERT_EQ(next.size(), 3 * H);
+                for (std::size_t i = 0; i < H; ++i) {
+                    ASSERT_LE(std::abs(next[i * 3 + 2]), S(1));
+                    ASSERT_LE(std::abs(next[i * 3 + 1]), S(1));
+                    // The shadow runs last and leaves its estimate in the workspace.
+                    ASSERT_LE(std::abs(m.workspace->estimate[i]), S(1));
+                }
+                for (const S v : m.state->variance) {
+                    ASSERT_TRUE(std::isfinite(v) && v >= S(0));
+                }
+                for (const S v : m.state->shadow.variance) {
+                    ASSERT_TRUE(std::isfinite(v) && v >= S(0));
+                }
+            }
+        }
+    }
+
+    // @relation(CAF-CANCELLER-067, scope=function)
+    TYPED_TEST(canceller_formats, AWeakFirstReferenceCannotAmplifyTheNextImpulse) {
+        check_startup<TypeParam, 128, 16>();
+        check_startup<TypeParam, 256, 4>();
+    }
+
     // The latch on MuTap's corpus, with the echo design: hop 99, where MuTap's chain, reading its
     // suppressor's ratio, latched at 104.
     // @relation(CAF-CANCELLER-007, scope=function)
