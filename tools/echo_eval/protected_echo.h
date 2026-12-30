@@ -14,11 +14,13 @@
 
 namespace echo_eval {
 
-    enum class protection { detect, project, combined };
+    enum class protection { detect, combined };
+
+    enum class onset { original, release, protect };
 
     struct events {
         std::uint32_t invalid_input{}, model_faults{}, send_faults{}, dry_hops{}, projections{};
-        std::uint32_t tap_projections{}, nonfinite{};
+        std::uint32_t tap_projections{}, nonfinite{}, local_hops{}, release_hops{};
         float         main_peak{}, shadow_peak{}, send_peak{}, raw_send_peak{};
     };
 
@@ -41,7 +43,14 @@ namespace echo_eval {
         block                    dry{};
         bool                     prime{}, seen_render{};
         const protection         policy;
-        events                   stats{};
+        const onset              response;
+        // A causal 64 ms history. Search every delay on a subset of
+        // microphone samples, then verify the best lag at full rate.
+        static constexpr std::size_t   history = 1024;
+        std::array<float, history + H> render{};
+        float                          previous_mix{}, pending_mix{}, previous_release{}, pending_release{};
+        std::size_t                    active_frames{}, release_hold{};
+        events                         stats{};
 
         static bool valid(float x) noexcept {
             return x >= -1 && x <= 1;
@@ -50,8 +59,12 @@ namespace echo_eval {
         void restart() noexcept {
             filter.reset(cs);
             suppressor.reset(ss);
-            seen_render = false;
-            prime       = true;
+            render.fill(0);
+            active_frames = 0;
+            previous_mix = pending_mix = previous_release = pending_release = 0;
+            release_hold                                                    = 0;
+            seen_render                                                     = false;
+            prime                                                           = true;
         }
 
         // Parseval for a real 2H transform. The coefficients are the spectra
@@ -101,12 +114,114 @@ namespace echo_eval {
                 seen_render = seen_render || std::abs(in[2 * i]) > 1e-7f;
                 good        = good && valid(a) && valid(b) && valid(stages[3 * i + 1]) && valid(cw.residual[i]);
             }
-            if (!good && policy != protection::project)
+            if (!good)
                 return false;
             return policy == protection::detect || (constrain(cs.filter) && constrain(cs.shadow.filter));
         }
 
+        // Once the delay search ends, leave the microphone mix closed.
+        // A residual inconsistent with the learned echo can release the
+        // receive guard without undoing linear cancellation or spectral gains.
+        void sustained(const std::array<float, H * 2>& in) noexcept {
+            float mic = 0, ref = 0, err = 0, estimate = 0;
+            for (std::size_t i = 0; i < H; ++i) {
+                const float x = in[2 * i], d = in[2 * i + 1], r = stages[3 * i + 1];
+                ref += x * x;
+                mic += d * d;
+                err += r * r;
+                estimate += stages[3 * i + 2] * stages[3 * i + 2];
+            }
+            if (mic > float(H) * 1e-5f && err > 0.35f * mic && (err > 0.16f * ref || estimate < 0.10f * mic))
+                release_hold = 2400;
+            else
+                release_hold = release_hold > H ? release_hold - H : 0;
+            pending_release = release_hold > 0 ? 1.f : 0.f;
+        }
+
+        float match(const std::array<float, 2 * H>& in, float mic) const noexcept {
+            float       peak   = 0;
+            std::size_t winner = 0;
+            for (std::size_t lag = 0; lag <= history; ++lag) {
+                float cross = 0, power = 0;
+                for (std::size_t k = 0; k < H / 8; ++k) {
+                    // Visit every sample phase to avoid periodic nulls.
+                    const std::size_t j = 8 * k + (k % 8);
+                    const float       x = render[history - lag + j];
+                    cross += x * in[2 * j + 1];
+                    power += x * x;
+                }
+                if (power > 1e-12f && cross * cross > peak * power) {
+                    peak   = cross * cross / power;
+                    winner = lag;
+                }
+            }
+            float cross = 0, power = 0;
+            for (std::size_t j = 0; j < H; ++j) {
+                const float x = render[history - winner + j];
+                cross += x * in[2 * j + 1];
+                power += x * x;
+            }
+            return power > 1e-12f ? cross * cross / (power * mic) : 0.f;
+        }
+
+        // During acquisition a strong delayed render match argues for
+        // echo. Lack of a match alone is insufficient to pass the local mic.
+        float local_confidence(const std::array<float, H * 2>& in) noexcept {
+            if (response == onset::original || !seen_render)
+                return 0;
+            if (active_frames >= 4000 || cs.counters[0].latched) {
+                sustained(in);
+                return 0;
+            }
+            std::copy(render.begin() + H, render.end(), render.begin());
+            active_frames += H;
+            float mic = 0, err = 0;
+            for (std::size_t i = 0; i < H; ++i) {
+                const float d = in[2 * i + 1], r = stages[3 * i + 1];
+                render[history + i] = in[2 * i];
+                mic += d * d;
+                err += r * r;
+            }
+            if (mic < float(H) * 1e-5f || err < mic * 0.25f)
+                return 0;
+            const float best        = match(in, mic);
+            const float uncertainty = std::clamp((err / mic - 0.25f) * 2.f, 0.f, 1.f);
+            const float unrelated   = std::clamp((0.9f - best) * 6.f, 0.f, 1.f);
+            return uncertainty * unrelated;
+        }
+
+        void protect(block& out, float confidence) noexcept {
+            if (confidence > 0)
+                ++stats.local_hops;
+            const auto& c      = ss.counters[0];
+            const float loss   = c.latched ? 1.f : c.guard;
+            const float target = 0.9f * confidence;
+            if (pending_release > 0 && loss < 1.f)
+                ++stats.release_hops;
+            if (target <= 0 && previous_mix <= 0 && (loss >= 1.f || (pending_release <= 0 && previous_release <= 0))) {
+                previous_release = pending_release;
+                return;
+            }
+            const float lift = loss > 0 ? 1.f / loss - 1.f : 0.f;
+            for (std::size_t i = 0; i < H; ++i) {
+                // Open in 2 ms, close over a hop. The two inputs are
+                // delay matched and have already passed the range checks.
+                const float t       = std::min(1.f, float(i + 1) / (target > previous_mix ? 32.f : float(H)));
+                const float mix     = (1.f - t) * previous_mix + t * target;
+                const float release = (1.f - t) * previous_release + t * pending_release;
+                out[i] *= 1.f + lift * (response == onset::release ? std::max(mix, release) : release);
+                if (response == onset::protect)
+                    out[i] = (1.f - mix) * out[i] + mix * dry[i];
+            }
+            previous_mix     = target;
+            previous_release = pending_release;
+        }
+
         bool send(block& out, bool rendered) noexcept {
+            // Silence can produce a ratio close to one in the suppressor.
+            // Do not let that counter arm the receive guard independently.
+            if (!cs.counters[0].latched)
+                ss.counters[0].converge_count = 0;
             if (suppressor.run(ss, sw, stages, out) != H || ss.counters[0].non_finite || !powers(ss.floor_power))
                 return false;
             // Until the first render there is no acoustic echo. Avoid a transform
@@ -120,12 +235,17 @@ namespace echo_eval {
                     ++stats.nonfinite;
                 ok = ok && valid(v);
             }
-            return ok;
+            if (!ok)
+                return false;
+            if (rendered && response != onset::original)
+                protect(out, pending_mix);
+            return std::all_of(out.begin(), out.end(), valid);
         }
 
       public:
-        explicit processor(protection how = protection::detect) noexcept
-        : policy(how) {
+        explicit processor(protection how = protection::detect, onset mode = onset::protect) noexcept
+        : policy(how)
+        , response(mode) {
             reset();
         }
         void reset() noexcept {
@@ -150,8 +270,10 @@ namespace echo_eval {
                 ++stats.model_faults;
             else if (!send(out, rendered))
                 ++stats.send_faults;
-            else
-                fault = false;
+            else {
+                pending_mix = local_confidence(in);
+                fault       = false;
+            }
             if (fault || prime) {
                 out = dry;
                 ++stats.dry_hops;
