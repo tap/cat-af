@@ -1314,8 +1314,12 @@ in reverse at 0.1. A separate frozen test substitutes an inverted unit path, the
 correct unit path, under sustained excitation.
 <<<
 THEN: >>>
-The main and shadow impulse responses each have an absolute tap sum of at most eight
-in exact arithmetic after adaptation. The aligned predictions peak at 0.8 to within
+During acquisition the main and shadow impulse responses each have an absolute tap sum
+of at most eight in exact arithmetic after adaptation. Acquisition ends after 1024 render
+samples in hops with mean square above 1e-4. On any hop, if either model predicts an
+estimate or residual outside [-1, 1] or a nonfinite value, the normalized stage rejects
+the entire result, writes the valid microphone samples and zero estimate, resets both
+banks and increments its rejection count. The aligned predictions peak at 0.8 to within
 0.0001. The inverted model does not latch. The correct one latches after 20 hops.
 <<<
 RATIONALE: >>>
@@ -1324,6 +1328,5 @@ residual headroom. The normalized policy requires a time-constrained update. Und
 excitation it qualifies a hop only when the estimated to microphone power ratio is
 between 0.5 and 2 and the residual removes more than the design's converge_ratio
 fraction of microphone power. The render and microphone mean squares must exceed
-1e-8 and 1e-10. An unexcited hop loses one count, a power increase or a failed
-excited hop clears the count. The latch remains set until reset.
+1e-8 and 1e-10. An unexcited hop loses one count. A failed excited hop clears the count. The latch remains set until reset.
 <<<

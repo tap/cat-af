@@ -44,12 +44,12 @@ namespace echo_eval {
         bool                     prime{}, seen_render{};
         const protection         policy;
         const onset              response;
-        // A causal 64 ms history. Search every delay on a subset of
+        // Cover the linear model. Search every delay on a subset of
         // microphone samples, then verify the best lag at full rate.
-        static constexpr std::size_t   history = 1024;
+        static constexpr std::size_t   history = H == 128 ? 2048 : 1024;
         std::array<float, history + H> render{};
         float                          previous_mix{}, pending_mix{}, previous_release{}, pending_release{};
-        std::size_t                    active_frames{}, release_hold{};
+        std::size_t                    active_frames{}, release_hold{}, local_hold{};
         events                         stats{};
 
         static bool valid(float x) noexcept {
@@ -60,6 +60,7 @@ namespace echo_eval {
             filter.reset(cs);
             suppressor.reset(ss);
             render.fill(0);
+            local_hold    = 0;
             active_frames = 0;
             previous_mix = pending_mix = previous_release = pending_release = 0;
             release_hold                                                    = 0;
@@ -101,8 +102,8 @@ namespace echo_eval {
             if (filter.run(cs, cw, in, stages) != H)
                 return false;
             stats.tap_projections += cs.guard.projections - before;
-            if (cs.counters[0].non_finite || !powers(cs.variance) || !powers(cs.shadow.variance) || !powers(cs.noise)
-                || !powers(cs.shadow_noise))
+            if (cs.guard.rejected != 0 || cs.counters[0].non_finite || !powers(cs.variance)
+                || !powers(cs.shadow.variance) || !powers(cs.noise) || !powers(cs.shadow_noise))
                 return false;
             bool good = true;
             for (std::size_t i = 0; i < H; ++i) {
@@ -119,10 +120,12 @@ namespace echo_eval {
             return policy == protection::detect || (constrain(cs.filter) && constrain(cs.shadow.filter));
         }
 
-        // Once the delay search ends, leave the microphone mix closed.
+        // Retain local evidence through the end of an onset. If a stale
+        // estimate dominates the microphone and makes subtraction worse,
+        // crossfade toward the delay-matched microphone for that hop.
         // A residual inconsistent with the learned echo can release the
         // receive guard without undoing linear cancellation or spectral gains.
-        void sustained(const std::array<float, H * 2>& in) noexcept {
+        float sustained(const std::array<float, H * 2>& in) noexcept {
             float mic = 0, ref = 0, err = 0, estimate = 0;
             for (std::size_t i = 0; i < H; ++i) {
                 const float x = in[2 * i], d = in[2 * i + 1], r = stages[3 * i + 1];
@@ -131,37 +134,54 @@ namespace echo_eval {
                 err += r * r;
                 estimate += stages[3 * i + 2] * stages[3 * i + 2];
             }
-            if (mic > float(H) * 1e-5f && err > 0.35f * mic && (err > 0.16f * ref || estimate < 0.10f * mic))
+            const bool credible_local = mic > float(H) * 1e-5f && err > 0.35f * mic;
+            const bool stale          = estimate > mic && err > 1.5f * mic;
+            const bool keep           = local_hold > 0 && credible_local;
+            local_hold                = local_hold > H ? local_hold - H : 0;
+            if (credible_local && (err > 0.16f * ref || estimate < 0.10f * mic || keep || stale))
                 release_hold = 2400;
             else
                 release_hold = release_hold > H ? release_hold - H : 0;
             pending_release = release_hold > 0 ? 1.f : 0.f;
+            return stale || keep ? 1.f : 0.f;
         }
 
         float match(const std::array<float, 2 * H>& in, float mic) const noexcept {
-            float       peak   = 0;
-            std::size_t winner = 0;
-            for (std::size_t lag = 0; lag <= history; ++lag) {
+            // Recheck the two strongest lag candidates on every sample.
+            // Two reflections can share the energy almost equally.
+            float       peak = 0, second = 0;
+            std::size_t winner = 0, other = 0;
+            const auto  end = std::min(history, active_frames);
+            for (std::size_t lag = 0; lag <= end; ++lag) {
                 float cross = 0, power = 0;
                 for (std::size_t k = 0; k < H / 8; ++k) {
-                    // Visit every sample phase to avoid periodic nulls.
                     const std::size_t j = 8 * k + (k % 8);
                     const float       x = render[history - lag + j];
                     cross += x * in[2 * j + 1];
                     power += x * x;
                 }
-                if (power > 1e-12f && cross * cross > peak * power) {
-                    peak   = cross * cross / power;
-                    winner = lag;
+                if (power > 1e-12f && cross * cross > second * power) {
+                    second = cross * cross / power;
+                    other  = lag;
+                    if (second > peak) {
+                        std::swap(peak, second);
+                        std::swap(winner, other);
+                    }
                 }
             }
-            float cross = 0, power = 0;
+            float aa = 0, bb = 0, ab = 0, ad = 0, bd = 0;
             for (std::size_t j = 0; j < H; ++j) {
-                const float x = render[history - winner + j];
-                cross += x * in[2 * j + 1];
-                power += x * x;
+                const float a = render[history - winner + j], b = render[history - other + j], d = in[2 * j + 1];
+                aa += a * a;
+                bb += b * b;
+                ab += a * b;
+                ad += a * d;
+                bd += b * d;
             }
-            return power > 1e-12f ? cross * cross / (power * mic) : 0.f;
+            const float det = aa * bb - ab * ab;
+            if (det > 1e-4f * aa * bb && det > 1e-18f)
+                return (ad * ad * bb + bd * bd * aa - 2.f * ad * bd * ab) / (mic * det);
+            return aa > 1e-12f ? ad * ad / (aa * mic) : 0.f;
         }
 
         // During acquisition a strong delayed render match argues for
@@ -170,8 +190,7 @@ namespace echo_eval {
             if (response == onset::original || !seen_render)
                 return 0;
             if (active_frames >= 4000 || cs.counters[0].latched) {
-                sustained(in);
-                return 0;
+                return sustained(in);
             }
             std::copy(render.begin() + H, render.end(), render.begin());
             active_frames += H;
@@ -187,7 +206,12 @@ namespace echo_eval {
             const float best        = match(in, mic);
             const float uncertainty = std::clamp((err / mic - 0.25f) * 2.f, 0.f, 1.f);
             const float unrelated   = std::clamp((0.9f - best) * 6.f, 0.f, 1.f);
-            return uncertainty * unrelated;
+            const float confidence  = uncertainty * unrelated;
+            if (confidence > 0.75f)
+                local_hold = 4800;
+            else
+                local_hold = local_hold > H ? local_hold - H : 0;
+            return confidence;
         }
 
         void protect(block& out, float confidence) noexcept {
@@ -206,7 +230,9 @@ namespace echo_eval {
             for (std::size_t i = 0; i < H; ++i) {
                 // Open in 2 ms, close over a hop. The two inputs are
                 // delay matched and have already passed the range checks.
-                const float t       = std::min(1.f, float(i + 1) / (target > previous_mix ? 32.f : float(H)));
+                const float t = std::min(
+                    1.f,
+                    float(i + 1) / (target > previous_mix || pending_release > previous_release ? 32.f : float(H)));
                 const float mix     = (1.f - t) * previous_mix + t * target;
                 const float release = (1.f - t) * previous_release + t * pending_release;
                 out[i] *= 1.f + lift * (response == onset::release ? std::max(mix, release) : release);

@@ -588,6 +588,43 @@ namespace {
         EXPECT_TRUE(m.state->counters[0].latched);
     }
 
+    // @relation(CAF-CANCELLER-068, scope=function)
+    TYPED_TEST(canceller_formats, AnUnsafePredictionResetsBothBanksAfterAcquisition) {
+        using sample  = TypeParam;
+        using stage_t = cat_af::canceller<sample, 1, 1, 128, 16, cat_af::kalman, cat_af::no_prewhitening,
+                                          cat_af::no_guard, 2, cat_af::kalman_policy::normalized>;
+        const auto c  = stage_t::from_spec(stage_t::spec_type::echo(sample(16000)));
+        ASSERT_TRUE(c.has_value());
+        memory<stage_t> m(*c);
+        for (bool shadow : {true, false}) {
+            c->reset(*m.state);
+            std::vector<sample> in(256, sample(0));
+            in[0] = sample(0.7);
+            in[1] = sample(0.125);
+            for (std::size_t i = 0; i < 8; ++i)
+                run_in(*c, m, in, 128);
+            EXPECT_EQ(m.state->guard.excited, 1024u);
+            // Replace the direct tap after the acquisition budget has expired.
+            auto* bank = shadow ? m.state->shadow.filter.data() : m.state->filter.data();
+            for (std::size_t k = 0; k < 129; ++k)
+                bank[k] = {sample(2), sample(0)};
+            const auto out = run_in(*c, m, in, 128);
+            ASSERT_EQ(out.size(), 384u);
+            EXPECT_EQ(m.state->guard.rejected, 1u);
+            EXPECT_EQ(m.state->guard.excited, 0u);
+            EXPECT_EQ(m.state->hops, 9u);
+            for (std::size_t j = 0; j < 128; ++j) {
+                EXPECT_EQ(out[3 * j + 1], in[2 * j + 1]);
+                EXPECT_EQ(out[3 * j + 2], sample(0));
+            }
+            EXPECT_EQ(m.state->filter[0].re, sample(0));
+            EXPECT_EQ(m.state->shadow.filter[0].re, sample(0));
+            const auto next = run_in(*c, m, in, 128);
+            EXPECT_EQ(next[2], sample(0));
+            EXPECT_EQ(m.state->guard.rejected, 1u);
+        }
+    }
+
     // Both references see the same denominator. Check the gain, both variance
     // downdates and the covariance in a bin with a known weak input.
     // @relation(CAF-CANCELLER-067, scope=function)

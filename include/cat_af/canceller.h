@@ -216,7 +216,7 @@ CAT_AF_BEGIN_FFT_NAMESPACE
 
 
 /// The original MuTap update is retained for numerical comparisons only.
-/// Normalized mono echo processing additionally budgets the sum of absolute taps.
+/// Normalized mono echo processing bounds the initial tap sum and rejects unsafe predictions.
 enum class kalman_policy { mutap_reference, bounded, normalized };
 
 /// An adaptive canceller of the paths from `Refs` references to `Mics` microphones over a
@@ -326,6 +326,8 @@ class canceller {
 
     struct normalization {
         std::uint32_t projections; ///< L1 reductions across the main and shadow banks
+        std::uint32_t excited;     ///< render samples in sufficiently excited acquisition hops
+        std::uint32_t rejected;    ///< aggregate predictions rejected before leaving this stage
     };
 
     /// What one instance remembers.
@@ -414,7 +416,7 @@ class canceller {
         std::fill(st.narrowband.begin(), st.narrowband.end(), 0u);
         std::fill(st.counters.begin(), st.counters.end(), detail::canceller_counters<real>{});
         if constexpr (k_normalized)
-            st.guard.projections = 0;
+            st.guard = {};
         st.floor      = real(0);
         st.prior_sum  = real(0);
         st.hops       = 0;
@@ -801,7 +803,7 @@ class canceller {
         // Bound the complete model. For |render| <= 0.1, eight leaves
         // 0.2 headroom for rounding and the microphone in the residual.
         if constexpr (k_normalized) {
-            if (norm > real(8)) {
+            if (projected != nullptr && norm > real(8)) {
                 ++*projected;
                 const real scale = real(8) / norm;
                 for (std::size_t i = 0; i < Parts * k_bins; ++i) {
@@ -918,6 +920,15 @@ class canceller {
         if constexpr (k_guarded) {
             guard_hop(st, to);
         }
+        if constexpr (k_normalized) {
+            // Only budget the cold model. A permanent L1 projection prevents
+            // legitimate long paths from converging. Validate every prediction.
+            if (power > real(Hop) * real(1e-4) && st.guard.excited < 1024) {
+                st.guard.excited += static_cast<std::uint32_t>(Hop);
+            }
+            if (!safe_predictions(ws, to))
+                reject(st, to);
+        }
         ++st.hops;
     }
 
@@ -1018,6 +1029,40 @@ class canceller {
         }
     }
 
+    static bool in_range(real x) noexcept {
+        return x >= real(-1) && x <= real(1);
+    }
+
+    bool safe_predictions(const workspace& ws, const value_type* to) const noexcept {
+        const bool shadow = ShadowPartitions > 0 && m_design.numbers().rescue_drop_ratio > real(0);
+        for (std::size_t i = 0; i < Hop; ++i) {
+            if (!in_range(to[3 * i + 1]) || !in_range(to[3 * i + 2]))
+                return false;
+            if (shadow && (!in_range(ws.estimate[i]) || !in_range(ws.residual[i])))
+                return false;
+        }
+        return true;
+    }
+
+    // Discard this update in both banks. Preserve fault and projection counts.
+    // The downstream processor handles its own history and transport delay.
+    void reject(state& st, value_type* to) const noexcept {
+        const auto saved      = st.guard;
+        const auto hops       = st.hops;
+        const bool non_finite = st.counters[0].non_finite;
+        for (std::size_t i = 0; i < Hop; ++i) {
+            const auto x = st.held[2 * i], d = st.held[2 * i + 1];
+            to[3 * i]     = in_range(x) ? x : real(0);
+            to[3 * i + 1] = in_range(d) ? d : real(0);
+            to[3 * i + 2] = real(0);
+        }
+        reset(st);
+        st.hops                   = hops;
+        st.counters[0].non_finite = non_finite;
+        st.guard.projections      = saved.projections;
+        st.guard.rejected         = saved.rejected + 1;
+    }
+
     /// Ring q's discount, where the novelty discount runs; none elsewhere.
     const real* discount(const state& st, std::size_t q) const noexcept {
         const canceller_numbers<real>& n = m_design.numbers();
@@ -1036,7 +1081,7 @@ class canceller {
 
     static std::uint32_t* projection_count(state& st) noexcept {
         if constexpr (k_normalized)
-            return &st.guard.projections;
+            return st.guard.excited < 1024 ? &st.guard.projections : nullptr;
         else
             return nullptr;
     }
@@ -1224,7 +1269,7 @@ class canceller {
                 if (excited && plausible && main_power < mic * (real(1) - n.converge_ratio)) {
                     c.latched = ++c.converge_count >= n.converge_hold;
                 }
-                else if (excited || main_power > mic) {
+                else if (excited) {
                     c.converge_count = 0;
                 }
                 else if (c.converge_count > 0)
