@@ -1,7 +1,10 @@
+//
 // Copyright 2026 Timothy Place
+//
 // Experimental 16 kHz mono echo processor. Input and output are normalized floats.
-#ifndef CAT_AF_TOOLS_PROTECTED_ECHO_H
-#define CAT_AF_TOOLS_PROTECTED_ECHO_H
+
+#ifndef CAT_AF_TOOLS_ECHO_EVAL_PROTECTED_ECHO_H
+#define CAT_AF_TOOLS_ECHO_EVAL_PROTECTED_ECHO_H
 
 #include <algorithm>
 #include <array>
@@ -314,5 +317,7 @@ namespace echo_eval {
                 stats.send_peak = std::max(stats.send_peak, std::abs(y));
         }
     };
+
 } // namespace echo_eval
-#endif
+
+#endif // CAT_AF_TOOLS_ECHO_EVAL_PROTECTED_ECHO_H

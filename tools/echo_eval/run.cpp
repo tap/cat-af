@@ -40,6 +40,8 @@ int run(echo_eval::protection how, echo_eval::onset mode, bool drain) {
                  double(e.raw_send_peak), e.local_hops, e.release_hops);
     return std::ferror(stdin) || std::fflush(stdout) != 0;
 }
+
+
 int main(int argc, char** argv) {
     using echo_eval::protection;
     const bool drain = argc > 1 && std::strcmp(argv[argc - 1], "--drain") == 0;

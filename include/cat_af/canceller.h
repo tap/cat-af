@@ -68,11 +68,11 @@
 /// references, the guard and the discount on two far ends, a stereo far end unidentified    | |            | by the
 /// Kalman core; the coupled core's on a stereo far end, two far ends and alike references     |
 ///
-/// Its requirements, @reqref{CAF-CANCELLER-001} to @reqref{CAF-CANCELLER-067}, are in
+/// Its requirements, @reqref{CAF-CANCELLER-001} to @reqref{CAF-CANCELLER-068}, are in
 /// `requirements/canceller.sdoc`, its limits @reqref{CAF-CANCELLER-012} to @reqref{CAF-CANCELLER-016},
 /// @reqref{CAF-CANCELLER-022} to @reqref{CAF-CANCELLER-027}, @reqref{CAF-CANCELLER-030} to
 /// @reqref{CAF-CANCELLER-045}, @reqref{CAF-CANCELLER-050}, @reqref{CAF-CANCELLER-053} to
-/// @reqref{CAF-CANCELLER-059} and @reqref{CAF-CANCELLER-063} to @reqref{CAF-CANCELLER-067}.
+/// @reqref{CAF-CANCELLER-059} and @reqref{CAF-CANCELLER-063} to @reqref{CAF-CANCELLER-068}.
 //
 // Copyright 2026 Timothy Place
 
@@ -219,6 +219,7 @@ CAT_AF_BEGIN_FFT_NAMESPACE
 /// Normalized mono echo processing bounds the initial tap sum and rejects unsafe predictions.
 enum class kalman_policy { mutap_reference, bounded, normalized };
 
+
 /// An adaptive canceller of the paths from `Refs` references to `Mics` microphones over a
 /// filter of `Partitions` hops of `Hop` frames, by the Kalman core or by NLMS.
 template <typename S, std::size_t Refs, std::size_t Mics, std::size_t Hop, std::size_t Partitions,
@@ -362,7 +363,7 @@ class canceller {
         std::uint32_t                                      head;       ///< the ring's newest slot
         std::uint32_t                                      white_head; ///< the prewhitened rings' newest slot
         std::conditional_t<k_normalized, normalization, typename detail::canceller_guard_state<Guard, Hop>::type>
-            guard; ///< the howl guard's
+            guard; ///< howl guard or normalized echo counters
     };
 
     /// What a call needs.
