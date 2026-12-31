@@ -127,10 +127,31 @@ namespace echo_eval {
             return filter;
         }
 
+        // Seed the filter on its first hop. While acquiring or relearning,
+        // avoid fitting a much louder microphone to a quiet reference.
+        // The frozen design still predicts and advances the render history.
+        const C& adaptation(const C& design, const typename C::state& state,
+                            const std::array<float, 2 * H>& in) const noexcept {
+            if constexpr (Adaptive) {
+                if (state.hops == 0 || (state.counters[0].latched && !selector.relocating()))
+                    return design;
+                float render = 0, mic = 0;
+                for (std::size_t i = 0; i < H; ++i) {
+                    render += in[2 * i] * in[2 * i];
+                    mic += in[2 * i + 1] * in[2 * i + 1];
+                }
+                if (render < H * 1.e-4f && mic > 4.f * render) {
+                    static const C frozen = *C::from_spec(spec.with_adapt(false));
+                    return frozen;
+                }
+            }
+            return design;
+        }
+
         bool checked_prediction(const C& design, typename C::state& state, const std::array<float, 2 * H>& in,
                                 std::array<float, 3 * H>& prediction) noexcept {
             const auto before = state.guard.projections;
-            if (design.run(state, cw, in, prediction) != H)
+            if (adaptation(design, state, in).run(state, cw, in, prediction) != H)
                 return false;
             stats.tap_projections += state.guard.projections - before;
             if (state.guard.rejected != 0 || state.counters[0].non_finite || !powers(state.variance)

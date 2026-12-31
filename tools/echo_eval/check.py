@@ -227,6 +227,76 @@ def check_adaptive(hop):
     print(f"adaptive, {hop} frames passed nonlinear, recovery and weak local speech checks.")
 
 
+def check_dynamic(hop):
+    """Test detector memory and an independent quiet onset exactly at a delay jump."""
+    rng = np.random.default_rng(6732)
+    n, change = 80000, 49152
+    t = np.arange(n) / 16000
+    # Changing loudspeaker level excites the detector's memory between hops.
+    ref = np.convolve(rng.uniform(-.32, .32, n), [.2, .6, .2], "same")
+    ref *= .62 + .36 * np.sin(2 * np.pi * (3 * t + .4 * t**2))
+    noise = rng.normal(0, .00033, n)
+
+    def room(x, delay, gain):
+        h = rng.normal(size=1120) * np.exp(-np.arange(1120) / 215)
+        h[0] = gain * np.linalg.norm(h)
+        return np.convolve(x, np.r_[np.zeros(delay), h])[:n] * .46 / np.linalg.norm(h)
+
+    def send(d):
+        y, stats = run(hop, np.column_stack((ref, d)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        return y.astype(float)
+
+    def ratio(x, y):
+        return 20 * np.log10(np.linalg.norm(x) / max(np.linalg.norm(y), 1.e-10))
+
+    # The attack, release, knee and compression ratio all differ from the bank.
+    shaped = np.empty_like(ref)
+    env = 0.
+    for i, v in enumerate(ref):
+        env += (.012 if v * v > env else .0013) * (v * v - env)
+        shaped[i] = v / (1 + env / .0015)**.37
+    dynamic = room(shaped, 197, .85)
+    fixed = room(ref, 117, .92)
+    other = room(ref, 489, -.58)
+    shifted = np.r_[fixed[:change], other[change:]]
+    local = np.zeros(n)
+    voice = np.convolve(rng.normal(size=16000), np.hanning(17), "same")
+    q = slice(change, change + len(voice))
+    peak = 0.
+    for i, v in enumerate(ref):
+        peak = max(abs(v), .999 * peak)
+        shaped[i] = v / max(1, peak / .10)**.68
+    limited = room(shaped, 231, .7)
+    for scenario, echo in [("dynamic", dynamic), ("peak", limited), ("shift", shifted)]:
+        y = send(echo + noise)
+        for window in (q, slice(-16000, None)):
+            loss = ratio(echo[window], y[window])
+            assert loss > 30, (hop, scenario, window, loss)
+        local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
+        y = send(echo + noise + local)
+        # Score both components on the same samples. A muted voice or dry
+        # fallback cannot pass even if the total output level looks plausible.
+        for window in (slice(change, change + 1600), q):
+            sources = np.column_stack((local[window], echo[window]))
+            gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
+            snr = ratio(local[window], y[window] - local[window])
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, scenario, window, gain)
+            if scenario in ("dynamic", "peak"):
+                assert abs(leak) < .1 and snr > 10, (hop, window, leak, snr)
+            else:
+                assert abs(leak) < .3 and snr > -2, (hop, window, leak, snr)
+
+    # A rejected hop must also clear the running compressor envelopes.
+    z = np.column_stack((ref, dynamic + noise)).astype("<f4")
+    z[change, 1] = np.nan
+    y, stats = run(hop, z, "adaptive")
+    assert stats[0] == 1 and stats[3] == 2, stats
+    clean, _ = run(hop, z[change + hop:], "adaptive")
+    np.testing.assert_array_equal(y[change + hop:], clean)
+    print(f"adaptive, {hop} frames passed compression and simultaneous room and voice changes.")
+
+
 if __name__ == "__main__":
     for size in (128, 256):
         for response in ("protect", "selective", "adaptive"):
@@ -234,3 +304,4 @@ if __name__ == "__main__":
         for response in ("selective", "adaptive"):
             check_selective(size, response)
         check_adaptive(size)
+        check_dynamic(size)

@@ -13,16 +13,45 @@
 
 namespace echo_eval {
 
-    // Each static loudspeaker curve drives a separate adaptive room filter.
+    // Each loudspeaker model drives a separate adaptive room filter.
     // Compare prediction errors on the same mic before any spectral gains.
     // All banks share one workspace and go through the same safety checks.
     template <std::size_t H, typename Filter>
     class echo_paths {
         static constexpr std::array<float, 3> knees{.0625f, .125f, .25f};
-        static constexpr std::size_t          count = 1 + 2 * knees.size();
-        using input                                 = std::array<float, 2 * H>;
-        using prediction                            = std::array<float, 3 * H>;
-        using state                                 = typename Filter::state;
+        static constexpr std::size_t          curves = 1 + 2 * knees.size();
+
+        // Level detectors at 16 kHz. The first follows
+        // average power in both directions. Two have slow releases.
+        // The peak detector attacks immediately and decays over 50 ms.
+        struct compressor {
+            float knee, attack, release;
+            bool  peak = false;
+
+            float apply(float x, float& level) const noexcept {
+                // Both detectors give 3:1 compression above the knee.
+                // No lookahead or makeup gain.
+                if (peak) {
+                    level             = std::max(std::abs(x), (1.f - release) * level);
+                    const float ratio = std::max(1.f, level / knee);
+                    return x / std::cbrt(ratio * ratio);
+                }
+                const float power = x * x;
+                level += (power > level ? attack : release) * (power - level);
+                return x / std::cbrt(1.f + level / (knee * knee));
+            }
+        };
+        static constexpr std::array<compressor, 4> dynamics{{
+            {.04f, 1.f / 256, 1.f / 256},
+            {.035f, 1.f / 64, 1.f / 1024},
+            {.08f, 1.f / 32, 1.f / 2048},
+            {.085f, 1.f, 1.f / 800, true},
+        }};
+        static constexpr std::size_t               count = curves + dynamics.size();
+        std::array<float, dynamics.size()>         levels{};
+        using input      = std::array<float, 2 * H>;
+        using prediction = std::array<float, 3 * H>;
+        using state      = typename Filter::state;
         std::array<state, count>      paths{};
         std::array<prediction, count> predictions{};
         std::array<float, count>      errors{};
@@ -50,6 +79,13 @@ namespace echo_eval {
             shaped = in;
             if (k == 0)
                 return;
+            if (k >= curves) {
+                const auto c     = dynamics[k - curves];
+                float&     level = levels[k - curves];
+                for (std::size_t i = 0; i < H; ++i)
+                    shaped[2 * i] = c.apply(in[2 * i], level);
+                return;
+            }
             // Same slope at zero for every curve. The soft limiter is odd,
             // monotone and approaches the same asymptote as the hard clipper.
             const float knee = knees[(k - 1) % knees.size()];
@@ -80,13 +116,15 @@ namespace echo_eval {
         template <typename Check, typename Selector>
         bool recover(const Filter& filter, float mic, prediction& out, Check& check, Selector& selector) noexcept {
             const float current = error(out);
+            const bool  moving  = selector.relocating();
             if (current < .15f * mic && mic > H * 1.e-5f)
                 successful = std::min<std::size_t>(3200, successful + H);
-            if (elapsed > 11200)
+            if (elapsed > (moving ? 24000u : 11200u))
                 elapsed = 0;
             if (elapsed == 0) {
-                // Only a previously successful fit may start a 700 ms trial.
-                if (successful < 3200 || current <= .18f * mic || mic <= H * 1.e-5f)
+                // Require 200 ms of success or a verified path change.
+                // A move can need 1.5 s of overlap instead of 700 ms.
+                if ((successful < 3200 && !moving) || current <= .18f * mic || mic <= H * 1.e-5f)
                     return true;
                 filter.reset(fresh);
                 incumbent = challenger = excitation = 0;
@@ -108,6 +146,12 @@ namespace echo_eval {
                 errors[selected]     = microphone * (challenger / excitation);
                 selector.relearn();
             }
+            // During a move, borrow a better prediction one hop at a
+            // time. Only the stricter test above can replace filter state.
+            else if (moving && elapsed >= 800 && challenger < .85f * incumbent && challenger < .92f * excitation
+                     && error(alternative) < current) {
+                out = alternative;
+            }
             return true;
         }
 
@@ -115,6 +159,7 @@ namespace echo_eval {
         void reset(const Filter& filter) noexcept {
             for (auto& path : paths)
                 filter.reset(path);
+            levels.fill(0);
             errors.fill(0);
             microphone = 0;
             selected = age = successful = elapsed = 0;
@@ -144,7 +189,10 @@ namespace echo_eval {
             }
             choose();
             out = predictions[selected];
-            shape(in, selected);
+            // The filter passes its input reference through. Reuse it so
+            // neither recovery nor selection advances a detector twice.
+            for (std::size_t i = 0; i < H; ++i)
+                shaped[2 * i] = out[3 * i];
             return recover(filter, mic, out, check, selector);
         }
     };
