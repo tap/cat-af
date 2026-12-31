@@ -9,10 +9,10 @@ prewhitening and its howl guard; the residual suppressor that stands behind it o
 `feedback_loop`, which closes a loudspeaker's loop around a canceller; a howl detector;
 and the half-wave decorrelator a stereo far end takes. They are in namespace `cat_af::`.
 
-It is written on [catenae](https://tap.github.io/catenae/), and its stages are catenae
-stages. A `cat_af::canceller` joins a `cat_af::residual_suppressor` with `|`, and the
-chain they make is a catenae chain. So most of what a reader needs is in catenae's guide,
-and is not repeated here:
+It is a companion library of [catenae](https://tap.github.io/catenae/), built on it, and
+its stages are catenae stages. A `cat_af::canceller` joins a
+`cat_af::residual_suppressor` with `|`, and the chain they make is a catenae chain. So
+most of what a reader needs is in catenae's guide, and is not repeated here:
 
 - **The contracts.** A [stage](https://tap.github.io/catenae/api/stage_contract.html)'s
   configuration, state and workspace, a

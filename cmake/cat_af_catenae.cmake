@@ -1,6 +1,6 @@
 # Copyright 2026 Timothy Place
 #
-# catenae, which cat-af is written on, from a checkout at the commit catenae.pin names
+# catenae, which cat-af is built on, from a checkout at the commit catenae.pin names
 # (PLAN.md, A4, as catedyn's is). No submodule and no FetchContent:
 #
 #   - a project that includes cat-af and already has catenae's target keeps its own, and nothing

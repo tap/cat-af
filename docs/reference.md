@@ -6,7 +6,7 @@ its requirements to their entries on the [requirements' own pages](../requiremen
 with the tests that pin them and their results.
 
 cat-af's stages are catenae's kind of stage: what a stage, a chain, a segmented stage and an event
-are, and the rules a library on catenae keeps, are catenae's contract pages, in
+are, and the rules a library built on catenae keeps, are catenae's contract pages, in
 [catenae's reference](https://tap.github.io/catenae/api/index.html).
 
 The words are those of catenae's glossary and of cat-af's own, the @ref glossary.

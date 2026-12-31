@@ -1,14 +1,14 @@
 # cat-af: the plan
 
-cat-af is adaptive cancellation for audio, written on catenae: a canceller that learns the paths
+cat-af is adaptive cancellation for audio, built on catenae: a canceller that learns the paths
 from loudspeakers to microphones and takes their echo or their feedback away, the residual
 suppressor behind it on a call, and the loop that closes a loudspeaker's feedback around a
 canceller, with the guard that holds it from howling. Its stages were written in catenae on the
 branch `AEC`, as the milestone CX, from MuTap's echo and feedback cancellers, and move here once
-(catenae's decision D71); it is a library like any other written on catenae, meeting catenae's
-public contracts and using nothing private to it. This file says what is decided for cat-af;
-catenae's `PLAN.md` says why it left, and `AEC`'s `PLAN.md` at `4a3c42d` holds the cancellers' row
-as it was decided there, with its history.
+(catenae's decision D71); it is one of catenae's *companion libraries*, and like any library
+built on catenae it meets catenae's public contracts and uses nothing private to it. This file
+says what is decided for cat-af; catenae's `PLAN.md` says why it left, and `AEC`'s `PLAN.md` at
+`4a3c42d` holds the cancellers' row as it was decided there, with its history.
 
 ## 1. Decisions
 
