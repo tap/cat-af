@@ -129,7 +129,9 @@ namespace echo_eval {
 
         // Seed the filter on its first hop. While acquiring or relearning,
         // avoid fitting a much louder microphone to a quiet reference.
-        // The frozen design still predicts and advances the render history.
+        // Keep learning quiet echoes when both channels are quiet, unless
+        // a confirmed move makes the old filter unreliable. The frozen
+        // design still predicts and advances the render history.
         const C& adaptation(const C& design, const typename C::state& state,
                             const std::array<float, 2 * H>& in) const noexcept {
             if constexpr (Adaptive) {
@@ -140,7 +142,7 @@ namespace echo_eval {
                     render += in[2 * i] * in[2 * i];
                     mic += in[2 * i + 1] * in[2 * i + 1];
                 }
-                if (render < H * 1.e-4f && mic > 4.f * render) {
+                if (render < H * 1.e-4f && (mic > H * 1.e-4f || selector.relocating()) && mic > 4.f * render) {
                     static const C frozen = *C::from_spec(spec.with_adapt(false));
                     return frozen;
                 }
