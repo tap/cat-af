@@ -33,9 +33,15 @@ their baselines were measured there, by catenae's Bench workflow on the same key
 | The 17 rows of `cancellers_main.cpp`, every key | catenae's Bench run [49956456973](https://github.com/tap/catenae/actions/runs/49956456973) at `2e1923c`, 2026-12-17: its `measured-<key>.json` artifacts, the counts copied, and `hexagon`'s from its job's log |
 
 catenae's `bench/README.md` at `4a3c42d` records each row's counts and checksums on every key with
-those runs, and what the rows measured of MuTap's ratios. On the host the 19 rows count here what
-they counted there, every one equal to its baseline to the instruction, with catenae at the pin
-(valgrind on `PATH`):
+those runs, and what the rows measured of MuTap's ratios.
+
+The in-place partition constraints and native-order Kalman spectra reduced the instruction
+counts in cat-af's Bench run [52875249828](https://github.com/tap/cat-af/actions/runs/52875249828)
+at `d701135`. The 33 rows that improved by more than 3 % now use that run's
+`measured-<key>.json` counts. They include 15 Hexagon rows, seven each on M33 and M4F,
+three on M55 and one on the host. All other baselines and all ceilings are unchanged.
+
+To check the host with catenae at the pin and valgrind on `PATH`:
 
 ```sh
 cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DCAT_AF_BUILD_TESTS=OFF -DCAT_AF_BUILD_BENCH=ON
