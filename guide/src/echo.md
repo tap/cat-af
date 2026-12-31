@@ -16,9 +16,8 @@ given it. It learns the path from the reference to the microphone, runs the refe
 through its estimate of that path, and subtracts. What is left, the *residual*, is the
 near end, and you would send it.
 
-cat-af can say that: `canceller<float, 1, 1, 256, 4>`, one reference, one microphone, a
-hop of 256 frames and 4 partitions of them, 1024 taps or 64 ms of room. The example runs
-it alone beside the pair, and so measures what it leaves.
+The example uses the normalized mono Kalman filter with a hop of 256 frames and
+four partitions. Its 1024 taps cover 64 ms. The example runs it alone and in the chain.
 
 ## What it costs on the target
 
@@ -30,12 +29,12 @@ build/examples/cat_af_example_echo
 ```
 
 ```text
-after 3.84 s: the estimate's power 0.999 of the microphone's, latched, rescues 1
-far end alone: the residual up to +21.6 dB against the echo at first, then 20 dB below it from 1.07 s
+after 3.84 s: the estimate's power 0.998 of the microphone's, latched, rescues 0
+far end alone: the residual up to +2.1 dB against the echo at first, then 20 dB below it from 0.51 s
 the send is 256 frames late, 16.0 ms
-far end alone: the residual 36.7 dB below the echo, the send +4.7 dB against the room's noise
-both ends: the send +1.8 dB against the near end
-near end alone: the send +0.41 dB against the near end
+far end alone: the residual 38.1 dB below the echo, the send +2.7 dB against the room's noise
+both ends: the send +1.9 dB against the near end
+near end alone: the send +0.47 dB against the near end
 CAT_AF_EXAMPLE_DONE ok=1
 ```
 
@@ -45,13 +44,13 @@ near end at -26 dBFS; then the near end talks alone for 2 s. The room's noise is
 dBFS.
 
 **A filter that has not learned the room does not cancel.** In the first hops the
-canceller's estimate overshoots, and its residual is up to 21.6 dB louder than the echo.
-The residual stays 20 dB under the echo only from 1.07 s.
+canceller's estimate overshoots, and its residual is up to 2.1 dB louder than the echo.
+The residual stays 20 dB under the echo only from 0.51 s.
 
-**A filter that has learned it leaves a residual.** From 2 s to 4 s the residual is 36.7
+**A filter that has learned it leaves a residual.** From 2 s to 4 s the residual is 38.1
 dB below the echo, and a canceller alone sends all of it back to the far talker.
 
-![The example's first 4 s, the far end alone, a hop at a time: the echo at the microphone; the canceller's residual, above the echo in the first hops and 20 dB under it from 1.07 s; and the send, at the room's noise.](figures/echo/convergence.svg)
+![The example's first 4 s, the far end alone, a hop at a time: the echo at the microphone; the canceller's residual, above the echo in the first hops and 20 dB under it from 0.51 s; and the send, at the room's noise.](figures/echo/convergence.svg)
 
 An adaptive filter cannot do better by adapting harder. Its taps end where the room does
 not, the room moves, and when both ends talk the near end is in the error it adapts on.
@@ -111,22 +110,21 @@ the canceller's.
 {{#include ../../examples/echo.cpp:reading}}
 ```
 
-A canceller is also read, between calls. Its *explained ratio* is the estimate's power
-over the microphone's in the last hop: 0.999 after 3.84 s, inside a syllable of the far
-end. It *latches* when that ratio has held above 0.9 for 20 hops, which is how a host
-knows it has converged. An overshooting estimate explains more than the microphone
-holds, so here it latches by 0.72 s, before the filter has converged. A latched
-canceller can *rescue* itself, lifting its uncertainty once to learn again: when its
-estimate carries over twice the microphone's power, or a shorter *shadow* filter leaves
-under half the main filter's residual. The shadow converges first and lifts it at
-1.23 s, which costs 1.4 dB of cancellation. The room never changed.
+Read the canceller between calls. After 3.84 s the estimate carries 0.998 of
+the microphone's power. The normalized 16 kHz canceller requires actual cancellation
+to *latch*. Each excited hop that removes over 90% of microphone power with a
+plausible estimate earns one count. A pause costs one count. A failed excited hop
+clears the count. At 20 the filter can *rescue* itself after a gain drop or when
+a shorter *shadow* filter leaves less residual echo.
+
+Here the latch sets at 1.01 s and neither rescue fires. During acquisition the
+filter limits the sum of absolute taps. It rejects unsafe predictions on every hop.
 
 ### What the suppressor adds
 
-While the far end talks alone the send is 4.7 dB over the room's noise: the echo is
-gone, and what the far talker hears is the room. While both talk the send is 1.8 dB over
-the near end, and with the near end alone 0.41 dB: the suppressor passes what the
-estimate does not explain.
+With the far end alone the send is 2.7 dB above room noise. With both ends
+talking the send is 1.9 dB above the near end. With the near end alone the
+difference is 0.47 dB.
 
 It costs a hop. The suppressor's filter is centred a hop late, so the send is 256 frames
 behind the microphone, 16.0 ms. A frame also waits up to 255 frames for its hop to fill:
@@ -142,37 +140,39 @@ records.
 python3 ../catenae/scripts/notebooks.py --root . check echo
 ```
 
-Every row meets its requirement at 48 and at 16 kHz. The terminal coupling loss is 68.3
-and 79.9 dB, against 46. In double talk with a loud near end, the send's attenuation is
-1.47 and 2.02 dB in its worst band, against 3 at most. With a quiet one, the echo's loss
-is 37.5 and 37.9 dB in its worst band, against 27. With the send reflected back into the
-far end, as P.1110's Annex E closes the loop, the path is stable at each of 11 return
-losses from 50 dB to 0.
+Terminal coupling loss is 68.4 and 78.3 dB against 46. With a loud near end,
+worst-band attenuation is 1.83 and 1.98 dB against a 3 dB maximum. With a quiet
+near end, worst-band echo loss is 37.6 and 38.0 dB against 27. Both paths are
+stable at all 11 return losses in the Annex E loop.
+
+The 16 kHz stability sweep uses 6 dB of headroom and restores the level at the meter.
+Without headroom, peaks reach 1.41, exceeding the normalized input range. Resets
+then increase the span to **15.20 dB**, failing the 6 dB requirement.
 
 ![The two double-talk measurements band by band at 48 and 16 kHz: the near end's attenuation while it is loud, within the 3 dB of the requirement in every band, and the echo's loss while it is quiet, above the requirement of 27 dB and the target of 33.](figures/echo/double_talk.svg)
 
-The rows have targets too, and six are missed:
+Six groups miss a target.
 
-- **Convergence by 0.6 s**: 33.6 and 34.1 dB of return loss against 40. Both rates meet
-  the requirement, 40 dB by 1.2 s, at 47.8 and 45.4.
-- **Stability at 16 kHz**: the return loss spans 3.92 dB against 3.
-- **The hangover at 16 kHz**: 0.5 s after double talk the return loss is 18.4 dB against
+- **Convergence**: 33.6 and 38.9 dB of return loss against 40. Both rates meet
+  the requirement, 40 dB by 1.2 s, at 47.8 and 40.8. Only 48 kHz reaches the 46 dB target at 1.2 s.
+- **Stability at 16 kHz**: the return loss spans 3.99 dB against 3.
+- **The hangover at 16 kHz**: 0.5 s after double talk the return loss is 18.3 dB against
   26.
-- **The transfer function's constancy**: the send's response moves 2.76 and 1.56 dB in
+- **The transfer function's constancy**: the send's response moves 2.84 and 1.83 dB in
   its worst third octave between double talk and the near end alone, against 1.5.
-- **Pumping**: the send's level spans 7.7 and 9.7 dB over the far end's bursts, against
+- **Pumping**: the send's level spans 7.6 and 9.6 dB over the far end's bursts, against
   5.
 - **A path that moves, at 16 kHz**: the echo reaches -55.6 dBm0(A) against -58.
 
 G.168 is written for a line's echo and disclaims an acoustic path. The notebook carries
 its tests' structure and criteria onto one all the same, and calls the result
 *G.168-adapted*: it claims nothing by G.168. On the canceller alone, from reset, the
-combined loss is 16.5 and 14.6 dB in the first 50 ms, against 12, and 49.3 and 50.1 dB
+combined loss is 16.5 and 14.6 dB in the first 50 ms, against 12, and 49.3 and 51.9 dB
 from 1 to 10 s, against 20. Then the room is changed under a converged canceller, with
-no reset. The rescue fires once, within 0.44 and 0.54 s, and from 1 to 2 s after the
-change the loss is 41.3 and 35.9 dB, against 20.
+no reset. The rescue fires once, within 0.44 and 0.56 s, and from 1 to 2 s after the
+change the loss is 41.3 and 35.0 dB, against 20.
 
-![The canceller alone, its residual on G.168's 35 ms meter at 48 and 16 kHz. Left, from reset, falling under Figure 11's bound. Right, after the room changes: the rescue fires in the first half second, and the residual is past 20 dB of combined loss from 1 s.](figures/echo/g168_adapted.svg)
+![The canceller alone, its residual on G.168's 35 ms meter at 48 and 16 kHz. Left, from reset, falling under Figure 11's bound. Right, after the room changes: the rescue fires within 0.56 s, and the residual is past 20 dB of combined loss from 1 s.](figures/echo/g168_adapted.svg)
 
 G.167 is withdrawn, and its values were provisional: the notebook runs its row and
 claims nothing by it.

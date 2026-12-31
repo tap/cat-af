@@ -53,11 +53,11 @@ The matched desktop comparator was Debian WebRTC Audio Processing 1.3-3+b1 with 
 
 All 72 active onset level checks passed. Fitting the known echo and speech jointly gave only 0.026–0.176 dB of preferential echo rejection across group medians. Separate probes found up to 15.45 dB weak speech loss and 7.95 dB loss during a continuing utterance. Two reflections 10 and 20 ms late at a 1 to 0.75 ratio left only 8.08 and 2.73 dB of initial attenuation respectively.
 
-The 128 and 256 Arm objects used 108432 and 141984 bytes. QEMU Cortex-M55 instruction counts were 1.60× and 1.10× the previous 256 reference over the primary trial. Quiet 128 reached 1.87× during the first 256 ms. Measure callback bursts and deadlines on hardware before choosing a geometry.
+Before the CI optimizations, the 128 and 256 Arm objects used 108432 and 141984 bytes. QEMU Cortex-M55 instruction counts were 1.60× and 1.10× the previous 256 reference over the primary trial. Quiet 128 reached 1.87× during the first 256 ms. Measure callback bursts and deadlines on hardware before choosing a geometry.
 
 ## Before promotion
 
 1. Replace most of the dry blend with selective residual suppression. Score both known components, weak and sustained local speech, and two-reflection echo on the same output. Reject persistent local losses above 3 dB.
 2. Improve path-change detection and rapid relearning without false rescues during double talk. Repeat the noisy and noiseless paired recovery tests and the room-switch trials.
 3. Coordinate C-chain fault recovery, verify updated storage, and repeat all tests through the exact proposed public entry. The ITU helper generally uses the default policy. The historical notch control retains its original limits on the MuTap reference. The bounded policy has a separate differential test.
-4. Resolve notebook and benchmark differences individually. Verify target deadlines, independent recordings, listening results and a current WebRTC build before making a competitive claim.
+4. Verify full-scale calibration on the device. In the 16 kHz notebook stability sweep, fixed 6 dB headroom gives a 3.99 dB span. Unscaled peaks of 1.41 trigger resets and produce a 15.20 dB span, exceeding the 6 dB requirement. Verify target deadlines, independent recordings, listening results and a current WebRTC build before making a competitive claim.
