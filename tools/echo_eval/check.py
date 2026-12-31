@@ -421,10 +421,10 @@ def check_dynamic(hop, seed=6732):
 
     # Leave time for the recovery mask to engage before a new talker
     # enters. Use the same gain, leakage and SNR bounds at both onsets.
-    if seed == 6732:
+    if seed in (6732, 6734, 6738, 6743):
         for delay in (4000, 12000):
             check_overlap("both", moved, change + delay)
-        print(f"adaptive, {hop} frames passed delayed speech during compressed recovery.")
+        print(f"adaptive, {hop} frames passed delayed speech during compressed recovery at seed {seed}.")
 
     # A rejected hop must also clear the running compressor envelopes.
     z = np.column_stack((ref, dynamic + noise)).astype("<f4")
@@ -491,5 +491,9 @@ if __name__ == "__main__":
             check_adaptive(size, 971 + offset)
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
+        # A quiet, low-frequency onset can have enough energy in the
+        # speech band while falling below a wideband level threshold.
+        for seed in (6936, 7033):
+            check_dynamic(size, seed)
         for rms in (.002, .0032):
             check_diffuse(size, rms)

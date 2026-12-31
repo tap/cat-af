@@ -76,7 +76,7 @@ namespace echo_eval {
             std::size_t remaining{}, age{}, voice{};
             float       baseline{}, initial{}, total{}, smoothed{}, difference{};
             float       render_low{}, residual_low{};
-            bool        displaced{};
+            bool        displaced{}, onset_pending{};
         };
         broadband_change change{};
         float            recent_mic{};
@@ -512,11 +512,12 @@ namespace echo_eval {
                     float avg = 0;
                     for (std::size_t j = 0; j < 8; ++j)
                         avg += mic[i - j];
-                    change.smoothed += square(avg / 8.f);
+                    const float low = square(avg / 8.f);
+                    change.smoothed += low;
                     change.total += square(mic[i]);
                     change.difference += square(mic[i] - mic[i - 1]);
                     if (change.age + i - H < 128)
-                        change.initial += square(mic[i]);
+                        change.initial += low;
                 }
                 change.render_low += e.low_render * (float(H) / 512.f);
             }
@@ -554,27 +555,40 @@ namespace echo_eval {
             // for energy from the first 8 ms and sustained level relative
             // to the last 250 ms. The difference power tests spectral tilt
             // independently of the low-band share.
-            const bool  present  = change.initial > 128.f * .30f * change.baseline;
-            const float expected = float(std::min<std::size_t>(512, change.age)) * change.baseline;
+            // Allow 3 dB less low-band power in the first 8 ms than
+            // across the complete onset.
+            constexpr float onset_share = .15f;
+            const bool      present     = change.initial > 128.f * .5f * onset_share * change.baseline;
+            const float     expected    = float(std::min<std::size_t>(512, change.age)) * change.baseline;
             if (change.age < 512) {
                 const bool early = change.age >= 256 && (confidence < .55f || change.displaced);
                 if (early && present && change.total > .36f * expected && change.difference < .70f * change.total)
                     return unit((onset - .30f) * 16.f);
                 return 0;
             }
-            if (change.displaced && change.age <= 1024 && present && change.total > .5f * expected
+            // Test sustained power in the onset band itself. Requiring
+            // broadband power here can discard a quiet, strongly voiced
+            // onset even after the early evidence agreed.
+            if (change.displaced && change.age <= 1024 && present && change.smoothed > onset_share * expected
                 && change.difference < .8f * change.total && onset > .15f + .45f * change.render_low)
                 change.voice = 3200;
-            // Do not wait for the smoothed share when a new voice arrives
-            // after the move. Require strong concentration in the current
-            // residual and substantial error or poor render agreement.
-            const auto concentrated     = [&](float share) { return share > .72f && share > e.low_render + .24f; };
-            const bool onset_after_move = change.displaced && concentrated(concentration) && change.residual_low > .61f
-                                          && (e.ratio > .25f || e.related < .80f);
-            const bool sustained = concentrated(change.residual_low);
-            if (change.age >= 1024 && (sustained || onset_after_move))
+            // Protect an onset on the first likely speech frame. A single
+            // bass-heavy reflection can also spike for a frame. Require
+            // persistent concentration, or evidence on the next frame that
+            // subtracting the early echo has exposed a low-band source.
+            const auto concentrated = [&](float share) { return share > .72f && share > e.low_render + .24f; };
+            if (change.age < 1024)
+                return change.voice ? 1.f : 0.f;
+            const bool attack = change.displaced && concentrated(concentration) && change.residual_low > .50f
+                                && (e.ratio > .25f || e.related < .80f);
+            const bool confirmed = change.onset_pending && concentration > .60f && concentration > e.low + .30f;
+            if (concentrated(change.residual_low) || confirmed || (attack && change.residual_low > .61f))
                 change.voice = 3200;
-            return change.voice ? 1.f : 0.f;
+            change.onset_pending = attack;
+            // Until confirmation, scale the first frame by the contrast
+            // between the residual and microphone low-frequency shares.
+            const float provisional = attack ? unit(4.f * (concentration - e.low)) : 0.f;
+            return change.voice ? 1.f : provisional;
         }
 
         void follow_room(const evidence& e) noexcept {

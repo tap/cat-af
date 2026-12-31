@@ -95,7 +95,7 @@ The 256-sample candidate closes most of the long-path gap and improves initial r
 5. A displaced reflection or a pending move also starts a temporary 40 ms normalized LMS filter on the selected render. It runs for up to 200 ms after the last cue or through a confirmed move. Seed it with the signed reflection, allow delay corrections during its first 300 ms and truncate the tail at the edge of the render history. Predict each hop before updating on pre-emphasized samples. Outside the broadband case below, before a move is confirmed require at least 0.4 lag confidence to use the short prediction. Blend in the resulting residual only when its windowed energy beats both the mic and the long filter. This estimate never replaces a room model and adds no buffering.
 6. During a confirmed move, estimate residual echo in each bin from its past correlation with the aligned render. The old room’s good fits no longer justify opening the mask. On narrowband playback, a temporary drop in spectral similarity is common. To protect speech, look for microphone power beyond the echo envelope or a strong residual peak inconsistent with the reference. Reserve the low-frequency onset cue for broadband playback.
 7. Broadband playback also permits a provisional 24 ms fit when the dominant delay stays fixed. Require a previously accurate prediction, excitation across at least half the bins by the squared ratio of the L1 and L2 norms, a large new error above 1 kHz and negative correlation with the old prediction. A local onset can briefly meet these conditions. At 32 ms, release the mask unless the old path still overpredicts or the lag tracker has evidence of movement. For the first 64 ms, refine the delay using the current frame. Both temporary filters must beat the same two error estimates. Neither changes the promotion criteria.
-8. During this recovery, compare the first 32 ms of microphone power with the preceding 250 ms. Check for energy in the first 8 ms, low first-difference power and a larger low-frequency share than the render predicts. Renew onset protection on sustained low-frequency excess in the better residual. A later onset can trigger it if both recent and current residuals concentrate in the low band. Independent spectral peaks can pass at any frequency. Release on loss of lag confidence after 64 ms. The mask lasts up to 1.5 seconds. With no displacement and over 1% residual power, allow up to 250 ms more for the long filter to settle. Bass-heavy reflections can still resemble speech.
+8. During this recovery, compare the first 32 ms of microphone power with the preceding 250 ms. Require low-band power in the first 8 ms and across the full onset, low first-difference power and a larger low-frequency share than the render predicts. Renew onset protection on sustained low-frequency excess in the better residual. For a later onset, open the low band immediately in proportion to the extra low-frequency share in the residual compared with the mic. Extend protection for 200 ms only if the recent residual is strongly concentrated or the next frame confirms a separate low-frequency source. Independent spectral peaks can pass at any frequency. Release on loss of lag confidence after 64 ms. The mask lasts up to 1.5 seconds. With no displacement and over 1% residual power, allow up to 250 ms more for the long filter to settle. Bass-heavy reflections can still resemble speech.
 9. If playback falls 30 dB below its recent peak and alignment confidence drops during learning, watch for a local onset for 1.5 seconds. A noisy microphone alone cannot prevent pause detection. Require the same signed reflection, at least 100 ms of reliable fits, low estimated leakage and a spectrally distinct residual carrying between 10% and 35% of the microphone power. The lower bound keeps well-cancelled echo from opening the speech mask. Only for this cue, count a fit obscured by steady noise if it still passes the same 12% error test after subtracting the estimated noise power from both sides. This never advances room or compressor learning. Protect that voice for 200 ms at a time. A confirmed move or filter replacement clears this signed-reflection cue. A pause can also interrupt learning before a reflection locks. For one second after playback resumes, broadband playback allows an independent check for low-frequency energy in the residual that is concentrated well beyond the render’s share and spectrally distinct from it. The established double-talk detector takes over at the usual reliability threshold.
 
 The startup noise estimate uses full microphone power, including low frequencies. Initialize on the first 4 ms and track decreases immediately. During silent playback before the first render, let the estimate rise quickly or restart after digital silence. Limit the rise once echo is possible. Keep 128 ms of hop energies in case the lag locks late. After observed silence, a leading voice must exceed the noise floor. With unknown playback history, require a rise at the estimated return unless a strong local spectrum dominates. A quiet fricative can qualify through negative correlation at one of four short lags across at least 64 samples. Low-pass noise often has high positive correlation. Limit the gain of a suspected cut echo once broadband playback aligns. The detector can still confuse a recording boundary with a local onset.
@@ -119,7 +119,7 @@ The original 13 draws (971–983, 6732–6744 and 451–463) and the next 12 rep
 | Fixture | Development seeds | Additional controls |
 | --- | --- | --- |
 | Nonlinear paths and fixed-delay room changes | 971–995 | Playback cuts and faults at 971–983. Noise and quiet fricatives at 971. |
-| Compression, delay changes and both together | 6732–6756 | Low-pass playback at 6732–6744. Delayed local onsets at 6732. |
+| Compression, delay changes and both together | 6732–6756 | Low-pass playback at 6732–6744. Delayed local onsets at 6732, 6734, 6738 and 6743. Additional room changes at 6936 and 7033. |
 | Diffuse room and playback pause | 451–475 | Higher noise levels at 451. |
 
 After three seconds of learning in an unchanged room, add an independent source with the render’s spectrum at 0.7, 1 and 1.4 times echo RMS. Require signed gain within ±3 dB and absolute echo coefficient below 0.1 in **each** of eight consecutive 250 ms windows. In the separate low-pass test, apply a 9- or 17-sample Hann filter before level modulation and restore the original RMS. Reuse the room responses and noise. In the second after the move require over 30 dB attenuation and no more than 0.2 dB loss against `selective`.
@@ -128,38 +128,46 @@ The additional offline CI fixtures require over 30 dB attenuation in the second 
 
 The dynamic checks use independent compressor settings and a separate room switch exactly when the weak source begins. All four scenarios require over 30 dB far-only attenuation in the first and last one-second scoring windows. For both the first 100 ms and the full second of overlap, the local coefficient must stay within 3 dB. The absolute echo coefficient must stay below 0.1 for compression and 0.3 during relocation. Waveform signal-to-error ratios must exceed 10 dB and −2 dB respectively. The restart test compares the output following a rejected hop to a cold run sample for sample.
 
-The combined test changes the delay and the room during dynamic compression at the same instant a weak local source starts. It keeps the 30 dB far-only and ±3 dB local gain requirements. Absolute echo coefficients must stay below 0.20 in the first 100 ms and 0.09 over the first second, with waveform signal-to-error ratios above 0 and 4 dB respectively. At seed 6732 the same overlap bounds also apply to onsets 250 and 750 ms after the change. A second restart interrupts that recovery. A diffuse-room test pauses playback for 512 ms during acquisition, then scores 400 ms of overlap. It requires over 25 dB far-only attenuation, local gain within 3 dB, an absolute echo coefficient below 0.1 and a waveform signal-to-error ratio above 3 dB. The diffuse test runs at microphone noise RMS 0.00055, 0.002 and 0.0032 with identical limits. Separate startup tests require over 30 dB at 0.0015, 0.002 and 0.0032, with and without 256 ms of microphone noise before playback. Test white noise, three-tap smoothing and a one-pole low-pass with coefficient 0.9. The white-noise prefix also runs with the first 16 or 128 ms muted. For band-limited onsets at 0.003 RMS, check ±3 dB fitted gain and an absolute echo coefficient below 0.7 over 100 and 300 ms. After a cut or rejected render hop during playback, the first scored second must exceed 15 dB and stay within 0.2 dB of the selective control or better. These synthetic tests use filtered noise. Recorded speech can be substantially harder.
+The combined test changes the delay and the room during dynamic compression at the same instant a weak local source starts. It keeps the 30 dB far-only and ±3 dB local gain requirements. Absolute echo coefficients must stay below 0.20 in the first 100 ms and 0.09 over the first second, with waveform signal-to-error ratios above 0 and 4 dB respectively. At seeds 6732, 6734, 6738 and 6743 the same overlap bounds also apply to onsets 250 and 750 ms after the change. A second restart interrupts that recovery. A diffuse-room test pauses playback for 512 ms during acquisition, then scores 400 ms of overlap. It requires over 25 dB far-only attenuation, local gain within 3 dB, an absolute echo coefficient below 0.1 and a waveform signal-to-error ratio above 3 dB. The diffuse test runs at microphone noise RMS 0.00055, 0.002 and 0.0032 with identical limits. Separate startup tests require over 30 dB at 0.0015, 0.002 and 0.0032, with and without 256 ms of microphone noise before playback. Test white noise, three-tap smoothing and a one-pole low-pass with coefficient 0.9. The white-noise prefix also runs with the first 16 or 128 ms muted. For band-limited onsets at 0.003 RMS, check ±3 dB fitted gain and an absolute echo coefficient below 0.7 over 100 and 300 ms. After a cut or rejected render hop during playback, the first scored second must exceed 15 dB and stay within 0.2 dB of the selective control or better. These synthetic tests use filtered noise. Recorded speech can be substantially harder.
 
 ### Held-out measurements
 
-We reserved 12 additional draws per family and scored the frozen detector at both hop sizes. Use offsets 100–111 in the three calls in the main loop of `check.py` to reproduce the inputs, giving seeds 1071–1082, 6832–6843 and 551–562. We kept these results out of tuning. These draws use the same simulator. Performance on other loudspeakers and recorded speech can differ.
+We scored 12 fresh draws per family after freezing the onset detector. To replay the inputs, use offsets 400–411 in the three calls in the main loop of `check.py`. This gives seeds 1371–1382, 7132–7143 and 851–862. These diagnostic draws use the same simulator as the development tests. Performance on other loudspeakers or recorded speech can differ.
 
-The tables show the worst measurements across both hop sizes. **Bold** values miss the corresponding CI bound. The first table covers echo-only attenuation in dB. The second shows the signed gain range, largest absolute echo coefficient and lowest waveform signal-to-error ratio in dB, with each metric scored separately. The worst values can come from different trials.
+The tables show the worst measurements across both hop sizes. **Bold** values miss the corresponding CI bound. Each metric is scored separately, so the worst values can come from different trials.
 
-| Echo-only input | First scoring window | Settled |
+| Echo-only input | First scoring window (dB) | Settled (dB) |
 | --- | ---: | ---: |
-| Linear startup | 30.13 | — |
-| Linear, saturation and clipping at the switch time | 48.93 | 32.22 |
-| Changed room, fixed delay | **21.63** | **24.86** |
-| Dynamic or peak compression | 41.22 | 33.11 |
-| Delay jump | 50.36 | **27.42** |
-| Compression and delay jump | **19.28** | 33.02 |
-| Diffuse room after playback pause | 28.09 | — |
+| Linear startup | 42.50 | — |
+| Linear, saturation and clipping at the switch time | 49.29 | 33.58 |
+| Changed room, fixed delay | **27.69** | 28.32 |
+| Dynamic or peak compression | 37.36 | 34.02 |
+| Delay jump | **19.28** | 38.28 |
+| Compression and delay jump | 43.01 | 34.58 |
+| Diffuse room after playback pause | 27.01 | — |
 
-| Local source and scoring interval | Gain range | Echo | SNR |
+| Local source and scoring interval | Signed gain range | Max absolute echo coefficient | Min waveform SNR (dB) |
 | --- | ---: | ---: | ---: |
-| Static curves and fixed-delay change, first 100 ms | 0.855–1.001 | 0.658 | −3.54 |
-| Same tests, final 300 ms | 0.805–0.958 | 0.013 | 8.98 |
-| Established, 0.7× echo RMS, each 250 ms | **0.303**–0.973 | 0.022 | — |
-| Established, equal RMS, each 250 ms | 0.866–0.972 | 0.027 | — |
-| Established, 1.4× echo RMS, each 250 ms | 0.879–0.985 | 0.031 | — |
-| Dynamic or peak compression, 100 ms and 1 s | 0.902–0.993 | 0.027 | 14.14 |
-| Delay jump, 100 ms and 1 s | 0.786–0.944 | 0.186 | 0.49 |
-| Compression and delay jump, 100 ms | **0.706**–0.983 | 0.139 | 1.53 |
-| Compression and delay jump, 1 s | 0.866–0.909 | 0.055 | 5.73 |
-| Diffuse room, 400 ms | 0.918–0.973 | 0.090 | 4.54 |
+| Static curves and fixed-delay change, first 100 ms | 0.885–1.001 | 0.645 | −3.35 |
+| Same tests, final 300 ms | 0.882–0.961 | 0.016 | 9.82 |
+| Established, 0.7× echo RMS, each 250 ms | 0.742–0.970 | 0.025 | — |
+| Established, equal RMS, each 250 ms | 0.869–0.969 | 0.032 | — |
+| Established, 1.4× echo RMS, each 250 ms | 0.882–0.987 | 0.037 | — |
+| Dynamic or peak compression, 100 ms and 1 s | 0.899–0.997 | 0.030 | 14.31 |
+| Delay jump, 100 ms and 1 s | 0.800–0.937 | 0.169 | 0.83 |
+| Compression and delay jump, 100 ms | 0.748–1.001 | **0.381** | **−2.21** |
+| Compression and delay jump, 1 s | 0.861–0.973 | 0.071 | 4.97 |
+| Diffuse room, 400 ms | 0.917–0.999 | **0.102** | 3.97 |
 
-The held-out set is diagnostic. Of 72 fixture runs (three families × 12 draws × two hop sizes), 12 missed at least one limit. Eight echo-only measurements missed, as did the first 100 ms of one simultaneous change. All 384 equal-level and louder 250 ms windows passed. Four of 192 quieter windows fell below −3 dB at seeds 1072 and 1081. The previous adaptive processor at `20752af` and its `selective` control also missed those windows. These remain limitations before promotion.
+Of 72 fixture runs (three families × 12 draws × two hop sizes), 67 met every bound. All 576 established double-talk windows passed, and every local gain stayed within ±3 dB. The five misses were as follows.
+
+- Echo-only attenuation fell short at seed 1382 (128 frames) and 7135 (both sizes).
+- At 7143 (256 frames), compression and a delay jump caused excessive echo and waveform error during the first 100 ms. The full second passed.
+- At 854 (128 frames), the diffuse-room echo coefficient reached 0.102 against the 0.1 limit.
+
+An earlier evaluation at [`7537073`](https://github.com/tap/cat-af/commit/7537073cde495cd68a1cf01095c27c6fe76ad3a0) used offsets 100–111. Twelve runs missed a bound. Four quieter double-talk windows also missed with both `selective` and the prior adaptive processor at `20752af`. Neither evaluation set was used for tuning. The two sets have different draws, so their pass counts cannot measure a paired improvement.
+
+Two exploratory sweeps at offsets 200–211 and 300–311 became development data. They exposed quiet onsets at seeds 6936 and 7033, which now have CI coverage. A separate weakness at seed 7034 remains. At 256 frames the first 100 ms had a fitted gain of 0.682, also seen at `20752af`.
 
 ## Before promotion
 
