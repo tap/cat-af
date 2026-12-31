@@ -44,7 +44,7 @@ namespace echo_eval {
         float       estimate_power{}, error_power{}, estimate_error{}, leakage{1};
         std::size_t recovery{}, reliable{}, near_hold{}, echo_hold{};
         bool        learned{};
-        std::size_t since_render{}, voice_hold{};
+        std::size_t since_render{}, voice_hold{}, model_mix{};
 
         std::size_t                                               anchor{}, moving{}, change_voice{}, low_hold{};
         std::size_t                                               anchored{}, pending{}, support{};
@@ -509,7 +509,7 @@ namespace echo_eval {
             inverted = false;
             anchored = pending = support = 0;
             anchor = moving = change_voice = low_hold = 0;
-            since_render = voice_hold = 0;
+            model_mix = since_render = voice_hold = 0;
             stable = fixed_lag = remaining = 0;
             queued = learned = false;
             fixed_gain       = 0;
@@ -528,15 +528,28 @@ namespace echo_eval {
         }
 
         bool process(const std::array<float, 2 * H>& in, const std::array<float, 3 * H>& stages, block& out) noexcept {
+            // Until the room has been learned, a tentative compressor can
+            // make ordinary echo look louder than the expected return.
+            // Crossfade the detector from raw to modeled render over 200 ms.
+            constexpr std::size_t fade = 3200;
+            if constexpr (Adaptive) {
+                if (reliable > 5400 || model_mix)
+                    model_mix = std::min(fade, model_mix + H);
+            }
             std::copy(render.begin() + H, render.end(), render.begin());
             std::copy(whitened.begin() + H, whitened.end(), whitened.begin());
             for (std::size_t i = 0; i < H; ++i) {
-                mic[i]                        = mic[i + H];
-                error[i]                      = error[i + H];
-                mic[i + H]                    = in[2 * i + 1];
-                error[i + H]                  = stages[3 * i + 1];
-                render[history + H + 1 + i]   = in[2 * i];
-                whitened[history + H + 1 + i] = in[2 * i] - .95f * render[history + H + i];
+                mic[i]       = mic[i + H];
+                error[i]     = error[i + H];
+                mic[i + H]   = in[2 * i + 1];
+                error[i + H] = stages[3 * i + 1];
+                float x      = in[2 * i];
+                if constexpr (Adaptive) {
+                    const float weight = float(model_mix) / float(fade);
+                    x                  = (1.f - weight) * x + weight * stages[3 * i];
+                }
+                render[history + H + 1 + i]   = x;
+                whitened[history + H + 1 + i] = x - .95f * render[history + H + i];
             }
             if constexpr (Adaptive) {
                 if (since_render

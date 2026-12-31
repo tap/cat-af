@@ -192,13 +192,6 @@ namespace echo_eval {
                 return checked_prediction(predictor(), model, in, stages);
         }
 
-        const std::array<float, 2 * H>& reference(const std::array<float, 2 * H>& in) const noexcept {
-            if constexpr (Adaptive)
-                return model.reference();
-            else
-                return in;
-        }
-
         // Retain local evidence through the end of an onset. If a stale
         // estimate dominates the microphone and makes subtraction worse,
         // crossfade toward the delay-matched microphone for that hop.
@@ -324,7 +317,7 @@ namespace echo_eval {
 
         bool send(const std::array<float, 2 * H>& in, block& out, bool rendered) noexcept {
             if constexpr (Selective) {
-                if (selector.process(reference(in), stages, out) && rendered)
+                if (selector.process(in, stages, out) && rendered)
                     ++stats.local_hops;
             }
             else {

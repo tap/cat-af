@@ -169,10 +169,6 @@ namespace echo_eval {
             return paths[selected];
         }
 
-        const input& reference() const noexcept {
-            return shaped;
-        }
-
         template <typename Check, typename Selector>
         bool predict(const Filter& filter, const Filter& design, const input& in, prediction& out, Check check,
                      Selector& selector) noexcept {
