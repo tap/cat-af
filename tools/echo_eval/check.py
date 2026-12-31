@@ -159,9 +159,45 @@ def check_selective(hop, mode):
     print(f"{mode}, {hop} frames passed the reflection, path change and double-talk checks.")
 
 
-def check_adaptive(hop):
+def check_startup(hop, render, linear, noise, switch):
+    def reduction(target, residual):
+        return 20 * np.log10(np.linalg.norm(target) / max(np.linalg.norm(residual), 1e-12))
+
+    # A cold clip or a coordinated restart can begin in the middle of
+    # playback. The echo from before the cut must not be treated as speech.
+    for restart in (False, True):
+        z = np.column_stack((render, linear + noise))
+        if restart:
+            z[switch, 0] = np.nan
+            start = switch + 2 * hop
+            target = linear[start:start + 16000]
+        else:
+            z = z[switch:]
+            start = 0
+            target = linear[switch:switch + 16000]
+        scores = []
+        for response in ("selective", "adaptive"):
+            y, stats = run(hop, z, response)
+            assert stats[0] == int(restart) and stats[3] == 2 * int(restart), stats
+            scores.append(reduction(target, y[start:start + len(target)]))
+        assert scores[1] > 15 and scores[1] >= scores[0] - .2, (hop, restart, scores)
+
+    # Include stationary mic noise before playback as well as a cold start.
+    # Keep the same first-second attenuation requirement at every level.
+    for rms in (.0015, .002, .0032):
+        for prefix in (0, 4096):
+            ref = np.r_[np.zeros(prefix), render[:20000]]
+            mic = np.r_[np.zeros(prefix), linear[:20000]] + noise[:len(ref)] * (rms / .0004)
+            y, stats = run(hop, np.column_stack((ref, mic)), "adaptive")
+            assert not stats[:4].any() and not stats[11], stats
+            startup = reduction(linear[:16000], y[prefix:prefix + 16000])
+            assert startup > 30, (hop, rms, prefix, startup)
+    print(f"adaptive, {hop} frames passed noisy startup and mid-playback restart checks.")
+
+
+def check_adaptive(hop, seed=971):
     """Require echo reduction and a correctly signed local component on the same send."""
-    rng = np.random.default_rng(971)
+    rng = np.random.default_rng(seed)
     count = 80000
     switch = 40960
     smooth = [.25, .5, .25]
@@ -189,18 +225,21 @@ def check_adaptive(hop):
     moved = linear.copy()
     moved[switch:] = room(render)[switch:]
     noise = rng.normal(0, .0004, count)
+    if seed == 971:
+        check_startup(hop, render, linear, noise, switch)
+
     for kind, echo in (("linear", linear), ("soft", soft), ("clip", clipped), ("moved", moved)):
         mic = echo + noise
         y = send(mic)
         # A clean loudspeaker should retain the linear startup behavior.
         if kind == "linear":
             startup = reduction(echo[:16000], y[:16000])
-            assert startup > 30, (hop, kind, startup)
+            assert startup > 30, (seed, hop, kind, startup)
         q = slice(switch, switch + 16000)
         loss = reduction(echo[q], y[q])
-        assert loss > 30, (hop, kind, loss)
+        assert loss > 30, (seed, hop, kind, loss)
         settled = reduction(echo[-16000:], y[-16000:])
-        assert settled > 25, (hop, kind, settled)
+        assert settled > 25, (seed, hop, kind, settled)
 
         # Start together, then allow time to learn before a second
         # quiet utterance. A dry send and an unconditional mute both fail.
@@ -212,8 +251,8 @@ def check_adaptive(hop):
             sources = np.column_stack([local[q], echo[q]])
             gain, leakage = np.linalg.lstsq(sources, y[q], rcond=None)[0]
             snr = reduction(local[q], local[q] - y[q])
-            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, kind, q, gain)
-            assert abs(leakage) < max_echo and snr > min_snr, (hop, kind, q, leakage, snr)
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, kind, q, gain)
+            assert abs(leakage) < max_echo and snr > min_snr, (seed, hop, kind, q, leakage, snr)
 
     # Invalidate an active bank. No old room, transfer curve or speech hold
     # may survive coordinated recovery, even if the next stream is unrelated.
@@ -224,12 +263,12 @@ def check_adaptive(hop):
     assert t[0] == 1 and t[3] == 2, t
     clean, _ = run(hop, z[switch+hop:], "adaptive")
     np.testing.assert_array_equal(y[switch+hop:], clean)
-    print(f"adaptive, {hop} frames passed nonlinear, recovery and weak local speech checks.")
+    print(f"adaptive, {hop} frames passed nonlinear, recovery and weak local speech checks at seed {seed}.")
 
 
-def check_dynamic(hop):
+def check_dynamic(hop, seed=6732):
     """Test detector memory and an independent quiet onset exactly at a delay jump."""
-    rng = np.random.default_rng(6732)
+    rng = np.random.default_rng(seed)
     n, change = 80000, 49152
     t = np.arange(n) / 16000
     # Changing loudspeaker level excites the detector's memory between hops.
@@ -261,7 +300,6 @@ def check_dynamic(hop):
     fixed = room(ref, 117, .92)
     other = room(ref, 489, -.58)
     shifted = np.r_[fixed[:change], other[change:]]
-    local = np.zeros(n)
     voice = np.convolve(rng.normal(size=16000), np.hanning(17), "same")
     q = slice(change, change + len(voice))
     peak = 0.
@@ -271,27 +309,41 @@ def check_dynamic(hop):
     limited = room(shaped, 231, .7)
     # Generate this room last so the existing fixtures keep their exact inputs.
     moved = np.r_[dynamic[:change], room(compressed, 653, -.65)[change:]]
+
+    def check_overlap(scenario, echo, start):
+        overlap = slice(start, start + len(voice))
+        local = np.zeros(n)
+        local[overlap] = .5 * voice * np.std(echo[overlap]) / np.std(voice)
+        y = send(echo + noise + local)
+        # Score both components on the same samples. A muted voice or dry
+        # fallback cannot pass even if the total output level looks plausible.
+        for window in (slice(start, start + 1600), overlap):
+            sources = np.column_stack((local[window], echo[window]))
+            gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
+            snr = ratio(local[window], y[window] - local[window])
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, scenario, window, gain)
+            if scenario in ("dynamic", "peak"):
+                assert abs(leak) < .1 and snr > 10, (seed, hop, window, leak, snr)
+            elif scenario == "both":
+                max_leak, min_snr = (.20, 0) if window.stop == start + 1600 else (.09, 4)
+                assert abs(leak) < max_leak and snr > min_snr, (seed, hop, scenario, window, leak, snr)
+            else:
+                assert abs(leak) < .3 and snr > -2, (seed, hop, window, leak, snr)
+        return local
+
     for scenario, echo in [("dynamic", dynamic), ("peak", limited), ("shift", shifted), ("both", moved)]:
         y = send(echo + noise)
         for window in (q, slice(-16000, None)):
             loss = ratio(echo[window], y[window])
-            assert loss > 30, (hop, scenario, window, loss)
-        local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
-        y = send(echo + noise + local)
-        # Score both components on the same samples. A muted voice or dry
-        # fallback cannot pass even if the total output level looks plausible.
-        for window in (slice(change, change + 1600), q):
-            sources = np.column_stack((local[window], echo[window]))
-            gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
-            snr = ratio(local[window], y[window] - local[window])
-            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, scenario, window, gain)
-            if scenario in ("dynamic", "peak"):
-                assert abs(leak) < .1 and snr > 10, (hop, window, leak, snr)
-            elif scenario == "both":
-                max_leak, min_snr = (.20, 0) if window.stop == change + 1600 else (.09, 4)
-                assert abs(leak) < max_leak and snr > min_snr, (hop, scenario, window, leak, snr)
-            else:
-                assert abs(leak) < .3 and snr > -2, (hop, window, leak, snr)
+            assert loss > 30, (seed, hop, scenario, window, loss)
+        local = check_overlap(scenario, echo, change)
+
+    # Leave time for the recovery mask to engage before a new talker
+    # enters. Use the same gain, leakage and SNR bounds at both onsets.
+    if seed == 6732:
+        for delay in (4000, 12000):
+            check_overlap("both", moved, change + delay)
+        print(f"adaptive, {hop} frames passed delayed speech during compressed recovery.")
 
     # A rejected hop must also clear the running compressor envelopes.
     z = np.column_stack((ref, dynamic + noise)).astype("<f4")
@@ -310,12 +362,12 @@ def check_dynamic(hop):
     assert stats[0] == 1 and stats[3] == 2, stats
     clean, _ = run(hop, z[fault + hop:], "adaptive")
     np.testing.assert_array_equal(y[fault + hop:], clean)
-    print(f"adaptive, {hop} frames passed compression and simultaneous room and voice changes.")
+    print(f"adaptive, {hop} frames passed compression and simultaneous room and voice changes at seed {seed}.")
 
 
-def check_diffuse(hop):
+def check_diffuse(hop, noise_rms=.00055, seed=451):
     """Interrupt learning in a long room, then add a quiet voice as playback resumes."""
-    rng = np.random.default_rng(451)
+    rng = np.random.default_rng(seed)
     n = 51200
     ref = np.convolve(rng.normal(size=n), np.hanning(5), "same")
     ref *= .055 / np.std(ref)
@@ -323,7 +375,7 @@ def check_diffuse(hop):
     taps = rng.normal(size=2200) * np.exp(-np.arange(2200) * 4 / 2200)
     taps[0] = -.55 * np.linalg.norm(taps)
     echo = np.convolve(ref, np.r_[np.zeros(531), taps])[:n] * .45 / np.linalg.norm(taps)
-    noise = rng.normal(0, .00055, n)
+    noise = rng.normal(0, noise_rms, n)
     start = 16384 + 2304
     q = slice(start, start + 6400)
     voice = np.convolve(rng.normal(size=6400), np.hanning(22), "same")
@@ -336,14 +388,14 @@ def check_diffuse(hop):
         return y[q].astype(float)
 
     far = send(echo + noise)
-    assert np.linalg.norm(far) < 10**(-25 / 20) * np.linalg.norm(echo[q]), hop
+    assert np.linalg.norm(far) < 10**(-25 / 20) * np.linalg.norm(echo[q]), (seed, hop, noise_rms)
     y = send(echo + noise + local)
     sources = np.column_stack((local[q], echo[q]))
     gain, leak = np.linalg.lstsq(sources, y, rcond=None)[0]
     snr = 20 * np.log10(np.linalg.norm(local[q]) / max(np.linalg.norm(y - local[q]), 1.e-10))
-    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
-    assert abs(leak) < .1 and snr > 3, (hop, leak, snr)
-    print(f"adaptive, {hop} frames passed diffuse-room speech and echo checks after a pause.")
+    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, gain)
+    assert abs(leak) < .1 and snr > 3, (seed, hop, leak, snr)
+    print(f"adaptive, {hop} frames passed diffuse-room speech and echo checks at {noise_rms} noise RMS, seed {seed}.")
 
 
 if __name__ == "__main__":
@@ -352,6 +404,11 @@ if __name__ == "__main__":
             check(size, response)
         for response in ("selective", "adaptive"):
             check_selective(size, response)
-        check_adaptive(size)
-        check_dynamic(size)
-        check_diffuse(size)
+        # Keep the original inputs at offset zero. Every draw must pass
+        # every bound, including both early and settled scoring windows.
+        for offset in range(13):
+            check_adaptive(size, 971 + offset)
+            check_dynamic(size, 6732 + offset)
+            check_diffuse(size, .00055, 451 + offset)
+        for rms in (.002, .0032):
+            check_diffuse(size, rms)

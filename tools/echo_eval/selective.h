@@ -42,10 +42,15 @@ namespace echo_eval {
         float                              frame_power{}, mic_power{}, previous_mic{}, confidence{}, path{};
         std::size_t                        lag{};
 
-        float       estimate_power{}, error_power{}, estimate_error{}, leakage{1};
-        std::size_t recovery{}, reliable{}, near_hold{}, echo_hold{};
-        bool        learned{};
-        std::size_t since_render{}, voice_hold{}, model_mix{}, resume{};
+        float                          estimate_power{}, error_power{}, estimate_error{}, leakage{1};
+        std::size_t                    recovery{}, reliable{}, near_hold{}, echo_hold{};
+        bool                           learned{};
+        std::size_t                    since_render{}, voice_hold{}, model_mix{}, resume{};
+        std::size_t                    noise_supported{};
+        float                          mic_floor{}, render_peak{};
+        std::size_t                    paused{};
+        std::array<float, history / H> startup_energy{};
+        bool                           observed_silence{}, render_quiet{};
 
         std::size_t                                               anchor{}, moving{}, change_voice{}, low_hold{};
         std::size_t                                               anchored{}, pending{}, support{};
@@ -64,6 +69,15 @@ namespace echo_eval {
         };
         struct unused {};
         std::conditional_t<Adaptive, early_path, unused> short_path{};
+
+        // Broadband excitation resolves a new path faster than voiced
+        // playback. Keep this provisional state separate from promotion.
+        struct broadband_change {
+            std::size_t remaining{}, age{}, voice{};
+            float       smoothed{}, total{}, render_low{}, residual_low{};
+            bool        displaced{};
+        };
+        broadband_change change{};
 
         // A nearly exact scalar path can be subtracted without masking a
         // weak voice. Queue one hop to match the overlap-add delay.
@@ -161,7 +175,8 @@ namespace echo_eval {
 
         struct evidence {
             float mic{}, error{}, ratio{}, similarity{}, related{}, excess{}, peak{}, residual_ratio{}, low{},
-                low_render{};
+                low_render{}, residual_low{}, upper_error{};
+            bool broadband{};
         };
 
         // Smooth adjacent bins and hold the render envelope over the tail.
@@ -169,7 +184,7 @@ namespace echo_eval {
         // outside the plausible echo envelope, even with a strong far end.
         evidence measure() noexcept {
             evidence e{};
-            float    total = 0, overlap = 0, affinity = 0;
+            float    total = 0, overlap = 0, affinity = 0, magnitude = 0;
             for (std::size_t k = 0; k <= H; ++k) {
                 const float d = power(input[k]), r = power(residual[k]);
                 const float smoothed = (power(reference[k]) * 2.f + power(reference[k > 0 ? k - 1 : k])
@@ -181,10 +196,14 @@ namespace echo_eval {
                 overlap += std::sqrt(r * envelope[k]);
                 affinity += std::sqrt(d * envelope[k]);
                 if constexpr (Adaptive) {
+                    magnitude += std::sqrt(envelope[k]);
                     if (k < H / 8) {
+                        e.residual_low += r;
                         e.low += d;
                         e.low_render += envelope[k];
                     }
+                    else
+                        e.upper_error += r;
                 }
                 e.mic += d;
                 e.error += r;
@@ -193,6 +212,9 @@ namespace echo_eval {
             if constexpr (Adaptive) {
                 e.low /= e.mic + 1.e-6f;
                 e.low_render /= total + 1.e-6f;
+                e.residual_low /= e.error + 1.e-9f;
+                // Effective number of excited bins (squared L1/L2).
+                e.broadband = square(magnitude) > .50f * total * float(H + 1) && e.low_render < .48f;
             }
             e.ratio      = e.error / (e.mic + 1e-7f);
             e.similarity = affinity / std::sqrt(total * e.mic + 1e-14f);
@@ -205,7 +227,7 @@ namespace echo_eval {
         // Residual power can spike for either a path change or a new voice.
         // Require agreement with the render AND correlation with the current
         // estimate before restoring unguarded adaptation for 300 ms.
-        void update_model(const evidence& e) noexcept {
+        bool update_model(const evidence& e) noexcept {
             if (e.ratio < .12f && e.mic > float(H * H) * 1.e-5f)
                 learned = true;
             if (e.mic > H * H * 1.e-5f && confidence > .3f && e.excess < .025f) {
@@ -219,6 +241,7 @@ namespace echo_eval {
             estimate_power *= retain;
             error_power *= retain;
             estimate_error *= retain;
+            const float prior_power = estimate_power, prior_cross = estimate_error;
             for (std::size_t i = H; i < N; ++i) {
                 const float r = error[i], y = mic[i] - r;
                 estimate_power += y * y;
@@ -226,9 +249,14 @@ namespace echo_eval {
                 estimate_error += y * r;
             }
             const float delta   = estimate_error / std::sqrt(error_power * estimate_power + 1e-13f);
-            const bool  changed = e.ratio > .28f && e.related > .65f && e.similarity > .74f && confidence > .39f
-                                 && e.excess < .04f && e.mic > H * H * 1.e-5f && std::abs(delta) > .22f;
-            recovery = changed ? 4800 : tick(recovery);
+            const bool  matches = e.ratio > .28f && e.related > .65f && e.similarity > .74f && confidence > .39f
+                                 && e.excess < .04f && e.mic > H * H * 1.e-5f;
+            recovery = matches && std::abs(delta) > .22f ? 4800 : tick(recovery);
+            // A stale estimate subtracts energy that is no longer there.
+            // Require anti-correlation and a disrupted upper band. Local
+            // low-frequency energy alone should not start reacquisition.
+            const bool lost = estimate_error - prior_cross < -.30f * (estimate_power - prior_power);
+            return matches && lost && delta < -.12f && e.upper_error > .30f * e.mic * (1.f - e.low);
         }
 
         float local_confidence(const evidence& e) noexcept {
@@ -238,32 +266,131 @@ namespace echo_eval {
             // After repeated successful predictions a small novel residual
             // matters even if a much stronger render dominates the mixture.
             if (reliable > 5400 && e.error > H * H * 7.e-7f) {
-                const float increase    = unit((e.ratio - .004f) * 100.f);
+                // A stationary floor can create spectral peaks even in a
+                // small residual. Require extra power above the quiet baseline
+                // and bound this correction if the stream began with speech.
+                float excess_noise = 0;
+                if constexpr (Adaptive)
+                    excess_noise = 14.f * H * H * std::clamp(mic_floor - 1.e-6f, 0.f, 9.e-6f);
+                const float correction  = std::min(.08f, excess_noise / (e.mic + 1.e-6f));
+                const float increase    = unit((e.ratio - .004f - correction) * 100.f);
                 const float novelty     = unit((e.peak - .16f) * 7.f);
                 const float accurate    = unit((.009f - leakage) * 180.f);
                 const float small_error = unit((.22f - e.ratio) * 18.f);
                 const float preserve    = recovery ? std::max(small_error, unit((.78f - e.related) * 10.f)) : 1.f;
                 local = std::max(local, increase * std::max(novelty * preserve, accurate * small_error));
             }
+            // Do not carry a noise-only hold across the first playback hop.
+            if constexpr (Adaptive) {
+                if (!learned && e.mic < H * H * 5.f * std::min(mic_floor, 1.e-5f))
+                    local = 0;
+            }
             near_hold = local > .65f ? 1000 : tick(near_hold);
             return near_hold ? 1.f : local;
         }
 
-        // A voice can lead the first acoustic return. Only use samples in
-        // the current frame that precede a credible lag, leaving 1 ms for
-        // delay error. Hold this evidence through the start of the phrase.
-        bool before_return() const noexcept {
+        // Use the first 4 ms to initialize the mic floor, then follow
+        // downward quickly and recover slowly. Half the mean squared
+        // difference estimates white noise power while discounting voiced
+        // energy. Detect playback pauses relative to recent render power.
+        void track_acquisition() noexcept {
+            float level = 0;
+            for (std::size_t i = H; i < N; ++i)
+                level += square(render[history + 1 + i]);
+            render_peak  = std::max(level, .99f * render_peak);
+            render_quiet = level <= .001f * render_peak;
+            if (render_quiet && render_peak > .0001f)
+                paused = 16000;
+            else if (!render_quiet)
+                paused = tick(paused);
+            if (!since_render && render_quiet)
+                observed_silence = true;
+            if (since_render
+                || std::any_of(render.end() - H, render.end(), [](float x) { return std::abs(x) > 1.e-7f; }))
+                since_render = std::min<std::size_t>(since_render + H, history + H);
+
+            // A credible lag may arrive a hop after the leading signal
+            // leaves the analysis window. Save power for each complete
+            // hop since playback began, overwriting it after each reset.
+            if (since_render && since_render <= history) {
+                float sum = 0;
+                for (std::size_t i = H; i < N; ++i)
+                    sum += square(mic[i]);
+                startup_energy[since_render / H - 1] = sum;
+            }
+            const std::size_t span  = mic_floor > 0 ? H : 64;
+            float             total = 0, difference = 0;
+            for (std::size_t i = H; i < H + span; ++i) {
+                total += square(mic[i]);
+                if (i > H)
+                    difference += .5f * square(mic[i] - mic[i - 1]);
+            }
+            // Zero denotes an uninitialized tracker. Digital silence is a
+            // valid low estimate, so the next echo must not reinitialize it.
+            const float observed = std::max(1.e-12f, std::min(total, difference) / float(span));
+            mic_floor            = mic_floor > 0 ? std::min(observed, mic_floor * 1.003f) : observed;
+        }
+
+        // Only trust a leading voice on its own if we observed silent
+        // playback first. A reset or a clip boundary can bisect an ongoing
+        // echo. With unknown history require a distinct rise at the return
+        // and significant foreground relative to that return.
+        bool voice_at_return() const noexcept {
             if (!since_render || since_render > history || lag <= 32 || confidence <= .30f)
                 return false;
-            float       energy_sum = 0;
-            std::size_t samples    = 0;
+            float       leading = 0, arrived = 0;
+            std::size_t before = 0, after = 0;
             for (std::size_t i = 0; i < N; ++i) {
                 if (since_render + i >= N && since_render + i + 16 < N + lag) {
-                    energy_sum += square(mic[i]);
-                    ++samples;
+                    leading += square(mic[i]);
+                    ++before;
+                }
+                if (since_render + i >= N + lag) {
+                    arrived += square(mic[i]);
+                    ++after;
                 }
             }
-            return samples >= 16 && energy_sum > float(samples) * 1.7e-6f;
+            if (before < 16 && since_render <= lag + N) {
+                for (std::size_t i = 0; (i + 1) * H + 16 <= lag && (i + 1) * H + N <= since_render; ++i) {
+                    leading += startup_energy[i];
+                    before += H;
+                }
+            }
+            if (before < 16 || after < 32)
+                return false;
+            leading /= float(before);
+            arrived /= float(after);
+            if (observed_silence)
+                return leading > std::max(1.7e-6f, 4.f * mic_floor);
+            return leading > std::max(1.5f * mic_floor, .035f * arrived) && leading < .55f * arrived;
+        }
+
+        // A pause in a partly learned room can leave a quiet local onset
+        // below the mixture's excess threshold. Count good fits obscured
+        // by stationary noise only for this cue, using the same 12% error
+        // test after removing the floor from both powers. Never advance
+        // the room or compressor selection counters here.
+        bool voice_after_pause(const evidence& e) noexcept {
+            // If a pause interrupted initial learning there may be no
+            // anchor yet. Look for a low-frequency residual that is both
+            // spectrally distinct and stronger than the render suggests.
+            if (paused && e.broadband && e.ratio > .10f && e.ratio < .55f && e.residual_low > .67f
+                && e.residual_low > e.low_render + .30f && e.related < .82f && e.mic > H * H * 1.e-5f)
+                return true;
+            resume = tick(resume);
+            if (!resume)
+                noise_supported = 0;
+            if (learned && confidence < .1f && render_quiet)
+                resume = 24000;
+            if (!resume)
+                return false;
+            const float floor = H * H * std::min(mic_floor, 1.e-5f);
+            if (e.ratio >= .12f && e.mic > 16.f * floor && confidence > .25f
+                && e.error - floor < .12f * (e.mic - floor))
+                noise_supported = std::min<std::size_t>(1600, noise_supported + H);
+            return reliable + noise_supported >= 1600 && leakage < .04f && anchored >= lock_time && lag == anchor
+                   && inverted == (path < 0) && e.ratio > .10f && e.ratio < .35f && e.peak > .5f && e.related < .76f
+                   && e.error > H * H * 4.e-6f;
         }
 
         bool protect_voice(const evidence& e) noexcept {
@@ -272,25 +399,18 @@ namespace echo_eval {
             // Once enough successful predictions are available, defer to
             // the established double-talk detector in local_confidence.
             if (reliable > 5400) {
-                resume = voice_hold = 0;
+                noise_supported = resume = voice_hold = 0;
                 return false;
             }
-            // A pause in a partially learned room can leave a quiet local
-            // onset below the mixture's excess threshold. Require the same
-            // signed reflection and a small but spectrally distinct error.
-            resume = tick(resume);
-            if (learned && confidence < .1f && e.mic < H * H * 2.e-6f)
-                resume = 24000;
-            if (resume && reliable >= 1600 && leakage < .04f && anchored >= lock_time && lag == anchor
-                && inverted == (path < 0) && e.ratio > .10f && e.ratio < .35f && e.peak > .5f && e.related < .76f
-                && e.error > H * H * 4.e-6f)
+            if (voice_after_pause(e))
                 voice_hold = std::max<std::size_t>(voice_hold, 3200);
-            if (before_return())
+            if (voice_at_return())
                 voice_hold = 16000;
             // A new local sound can also arrive after echo begins. Require
             // both spectral excess and poor agreement with the delayed render
             // before extending protection for half a second.
-            if (e.mic > H * H * 5.e-6f && e.excess > .045f && e.similarity < .74f && confidence < .5f && e.ratio > .10f)
+            if (since_render > 512 && e.mic > H * H * std::max(5.e-6f, 5.f * mic_floor) && e.excess > .045f
+                && e.similarity < .74f && confidence < .5f && e.ratio > .10f)
                 voice_hold = std::max<std::size_t>(voice_hold, 8000);
             voice_hold = tick(voice_hold);
             return voice_hold > 0;
@@ -325,12 +445,76 @@ namespace echo_eval {
             support = lag == pending ? support + H : H;
             pending = lag;
             if (support >= 512) {
-                resume = 0;
-                moving = 24000;
+                noise_supported = resume = 0;
+                moving                   = 24000;
                 echo_cross.fill({});
                 history_power.fill(0);
                 support = anchored = 0;
             }
+        }
+
+        // Use only new mic samples during the first 32 ms. An eight-sample
+        // average estimates low-frequency energy without including the old
+        // room from the overlapping half of the spectral window.
+        void observe_change(const evidence& e, bool disrupted) noexcept {
+            change.remaining = tick(change.remaining);
+            if (!change.remaining && !paused && disrupted && e.broadband && reliable >= 5400) {
+                change           = {};
+                change.remaining = 24000;
+            }
+            if (change.age > 1024 && confidence < .25f)
+                change.remaining = 0;
+            if (!change.remaining)
+                return;
+            if (change.age < 512) {
+                for (std::size_t i = H; i < N; ++i) {
+                    float avg = 0;
+                    for (std::size_t j = 0; j < 8; ++j)
+                        avg += mic[i - j];
+                    change.smoothed += square(avg / 8.f);
+                    change.total += square(mic[i]);
+                }
+                change.render_low += e.low_render * (float(H) / 512.f);
+            }
+            if (support || moving || std::max(lag, anchor) - std::min(lag, anchor) > 32 || confidence < .40f)
+                change.displaced = true;
+            change.age += H;
+        }
+
+        // During broadband motion do not reuse the previous room's local
+        // confidence. Protect a displaced onset for 200 ms. Renew it only
+        // on persistent low-band excess in the better prediction error.
+        float change_voice_gain(const evidence& e, float weight) noexcept {
+            if (!change.remaining)
+                return 0;
+            float concentration = e.residual_low;
+            if (weight > 0) {
+                float low = 0, total = 0;
+                for (std::size_t k = 0; k <= H; ++k) {
+                    const float p = power(short_path.residual[k]);
+                    if (k < H / 8)
+                        low += p;
+                    total += p;
+                }
+                concentration = low / (total + 1.e-10f);
+            }
+            change.residual_low += (H == 128 ? .20f : .36f) * (concentration - change.residual_low);
+            change.voice      = tick(change.voice);
+            const float onset = change.smoothed / (change.total + 1.e-10f);
+            if (change.age < 512)
+                return confidence < .55f || change.displaced ? unit((onset - .307f) * 11.f) : 0.f;
+            if (change.displaced && change.age <= 1024 && onset > .20f + .50f * change.render_low)
+                change.voice = 3200;
+            // Do not wait for the smoothed share when a new voice arrives
+            // after the move. Require strong concentration in the current
+            // residual and substantial error or poor render agreement.
+            const auto concentrated     = [&](float share) { return share > .72f && share > e.low_render + .24f; };
+            const bool onset_after_move = change.displaced && concentrated(concentration) && change.residual_low > .50f
+                                          && (e.ratio > .25f || e.related < .80f);
+            const bool sustained = concentrated(change.residual_low);
+            if (change.age >= 1024 && (sustained || onset_after_move))
+                change.voice = 3200;
+            return change.voice ? 1.f : 0.f;
         }
 
         void follow_room(const evidence& e) noexcept {
@@ -378,8 +562,16 @@ namespace echo_eval {
 
         // During reacquisition, retain bins with energy unexplained by
         // the aligned render. Keep subtracting the signed early reflection.
-        float recovery_gain(const evidence& e, std::size_t k, float gain, float local, float candidate,
-                            float floor) const noexcept {
+        float recovery_gain(const evidence& e, std::size_t k, float gain, float local, float candidate, float floor,
+                            float onset) const noexcept {
+            if (change.remaining) {
+                // Taper the onset mask around 1 kHz. Allow independent
+                // energy beyond the echo envelope in any band.
+                const float low = onset * unit(2.5f - 16.f * float(k) / float(H));
+                const float novel =
+                    unit((e.excess - .05f) * 10.f) * unit(2.f * candidate / (candidate + envelope[k] + 1.e-6f));
+                return floor + std::max(low, novel) * (1.f - floor);
+            }
             if (moving && e.ratio > .12f) {
                 const float likely = unit(1.65f * candidate / (candidate + .025f * envelope[k] + H * 4.e-7f));
                 gain               = std::max(floor, (change_voice ? 1.f : local * .55f) * std::sqrt(likely));
@@ -394,28 +586,46 @@ namespace echo_eval {
         // Predict the complete hop with frozen coefficients. Updating first
         // would let the filter fit the very speech we want to preserve.
         float early_weight(const evidence& e) noexcept {
-            if (!moving && !short_path.hold) {
+            const bool fast = change.remaining != 0;
+            if (!moving && !short_path.hold && !fast) {
                 short_path.age = 0;
                 return 0;
+            }
+            // For the first 64 ms a broadband frame can give a better
+            // lag than the tracker, whose history includes the old room.
+            auto  arrival = lag;
+            float gain    = path;
+            if (fast && change.age <= 1024) {
+                float       best   = .12f * frame_power;
+                const float margin = .03f * (*std::max_element(energy.begin(), energy.end())) + .0001f;
+                for (std::size_t k = 0; k <= history; ++k) {
+                    const float score = square(cross[k]) / (energy[k] + margin);
+                    if (score > best) {
+                        best    = score;
+                        arrival = history - k;
+                        gain    = std::clamp(cross[k] / (energy[k] + margin), -2.f, 2.f);
+                    }
+                }
             }
             constexpr auto taps = early_path::taps;
             // The first peak can be a secondary reflection. Allow correction
             // during acquisition, then keep the learned impulse through speech.
-            if (short_path.age < 4800 && lag != short_path.delay && confidence > .44f)
+            if (short_path.age < 4800 && arrival != short_path.delay && (fast || confidence > .44f))
                 short_path.age = 0;
             if (!short_path.age) {
-                short_path.delay = lag;
+                short_path.delay = arrival;
                 short_path.impulse.fill(0);
-                short_path.impulse[taps - 1] = path;
+                short_path.impulse[taps - 1] = gain;
             }
             else
                 std::copy(short_path.error.begin() + H, short_path.error.end(), short_path.error.begin());
 
             // Truncate the late taps at the edge of the render history.
-            const auto length       = std::min(taps, history + 1 - short_path.delay);
-            const auto offset       = history + 2 - short_path.delay - length;
-            const auto first        = short_path.age ? H : 0;
-            auto*      coefficients = short_path.impulse.data() + taps - length;
+            constexpr std::size_t early        = 384; // 24 ms on broadband playback
+            const auto            length       = std::min(fast ? early : taps, history + 1 - short_path.delay);
+            const auto            offset       = history + 2 - short_path.delay - length;
+            const auto            first        = short_path.age ? H : 0;
+            auto*                 coefficients = short_path.impulse.data() + taps - length;
             for (std::size_t i = first; i < N; ++i) {
                 const auto* x          = render.data() + offset + i;
                 float       prediction = 0;
@@ -425,21 +635,30 @@ namespace echo_eval {
             }
             // Regularized normalized LMS on pre-emphasized inputs. Skip the
             // first sample on restart because its predecessor is unavailable.
+            // The shorter fit needs less whitening. Reduce the step
+            // after initial alignment to limit drift during double talk.
+            std::array<float, early + N> filtered;
+            if (fast) {
+                for (std::size_t j = 0; j < length + N - 1; ++j)
+                    filtered[j] = render[offset + j] - .55f * render[offset + j - 1];
+            }
+            const float* training = fast ? filtered.data() : whitened.data() + offset;
             for (std::size_t i = std::max<std::size_t>(first, 1); i < N; ++i) {
-                const auto* x    = whitened.data() + offset + i;
-                float       norm = .004f, delta = mic[i] - .95f * mic[i - 1];
+                const auto* x    = training + i;
+                float       norm = .004f, delta = mic[i] - (fast ? .55f : .95f) * mic[i - 1];
                 for (std::size_t j = 0; j < length; ++j) {
                     norm += x[j] * x[j];
                     delta -= coefficients[j] * x[j];
                 }
-                const float step = (short_path.age < 2000 ? .55f : .24f) * delta / norm;
+                const float rate = fast ? (short_path.age < 1000 ? .28f : .05f) : (short_path.age < 2000 ? .55f : .24f);
+                const float step = rate * delta / norm;
                 for (std::size_t j = 0; j < length; ++j)
                     coefficients[j] += step * x[j];
                 ++short_path.age;
             }
-            // A weak, isolated lag estimate during double talk can warm
+            // On narrowband playback a weak lag estimate can warm
             // the predictor, but needs confirmation before reaching the send.
-            if (!moving && confidence < .4f)
+            if (!fast && !moving && confidence < .4f)
                 return 0;
             analyze(short_path.error.data(), short_path.residual);
             float sum = 0;
@@ -457,11 +676,13 @@ namespace echo_eval {
                 echo_hold = learned ? 2400 : H;
             else
                 echo_hold = tick(echo_hold);
-            update_model(e);
-            float weight = 0;
+            const bool disrupted = update_model(e);
+            float      weight = 0, onset = 0;
             if constexpr (Adaptive) {
+                observe_change(e, disrupted);
                 follow_room(e);
                 weight = early_weight(e);
+                onset  = change_voice_gain(e, weight);
             }
             float echo = echo_hold ? 1.f : unit((confidence - .33f) * 6.f);
             if (!learned && e.similarity < .88f)
@@ -505,7 +726,7 @@ namespace echo_eval {
                     learned ? std::max(mask, .87f * unit((e.peak - .25f) * 4.f)) : (.98f + .02f * mask);
                 float gain = 1.f - echo * (1.f - std::max(floor, local * (voice ? std::max(.95f, retain) : retain)));
                 if constexpr (Adaptive)
-                    gain = recovery_gain(e, k, gain, local, candidate, floor);
+                    gain = recovery_gain(e, k, gain, local, candidate, floor, onset);
                 input[k] = {re * gain, im * gain};
             }
             return (local > .5f || echo < .5f) && e.mic > H * H * 1.e-6f;
@@ -588,8 +809,8 @@ namespace echo_eval {
         // A replacement has already beaten the old model. Keep the
         // overlap-add and render histories intact while its tail adapts.
         void relearn() noexcept {
-            resume = reliable = near_hold = 0;
-            leakage                       = 1;
+            noise_supported = resume = reliable = near_hold = 0;
+            leakage                                         = 1;
             estimate_power = error_power = estimate_error = 0;
             recovery                                      = 3200;
         }
@@ -604,11 +825,16 @@ namespace echo_eval {
 
         void reset() noexcept {
             // Spectra and scratch arrays are completely overwritten each hop.
+            change   = {};
+            paused   = 0;
             inverted = false;
             anchored = pending = support = 0;
             anchor = moving = change_voice = low_hold = 0;
             if constexpr (Adaptive)
                 short_path.age = short_path.hold = 0;
+            noise_supported  = 0;
+            observed_silence = render_quiet = false;
+            mic_floor = render_peak = 0;
             model_mix = since_render = voice_hold = resume = 0;
             stable = fixed_lag = remaining = 0;
             queued = learned = false;
@@ -651,11 +877,8 @@ namespace echo_eval {
                 render[history + H + 1 + i]   = x;
                 whitened[history + H + 1 + i] = x - .95f * render[history + H + i];
             }
-            if constexpr (Adaptive) {
-                if (since_render
-                    || std::any_of(render.end() - H, render.end(), [](float x) { return std::abs(x) > 1.e-7f; }))
-                    since_render = std::min<std::size_t>(since_render + H, history + H);
-            }
+            if constexpr (Adaptive)
+                track_acquisition();
             track();
             analyze(render.data() + history + 1 - lag, reference);
             analyze(mic.data(), input);
