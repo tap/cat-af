@@ -54,6 +54,7 @@
 #ifndef CAT_AF_RESIDUAL_SUPPRESSOR_H
 #define CAT_AF_RESIDUAL_SUPPRESSOR_H
 
+#include "cat_af/detail/canceller_kernel.h"
 #include "cat_af/detail/suppressor_kernel.h"
 #include "cat_af/namespace.h"
 #include "cat_af/residual_suppressor_design.h"
@@ -405,8 +406,11 @@ class residual_suppressor {
         }
         real power = real(0);
         if (n.guard_loss < real(1) && open) {
-            power             = detail::suppressor_power<real>(st.held.data(), Hop, k_in, Refs);
-            st.receive_active = detail::suppressor_receive<real>(st.floor, power, n.activity_ratio);
+            // The receive tracker and its sums are shared by both echo stages.
+            for (std::size_t r = 0; r < Refs; ++r) {
+                power += detail::canceller_energy_strided(st.held.data() + r, Hop, k_in);
+            }
+            st.receive_active = detail::canceller_receive<real>(st.floor, power, n.activity_ratio);
         }
         for (std::size_t m = 0; m < Mics; ++m) {
             send(st, ws, m, power, out);

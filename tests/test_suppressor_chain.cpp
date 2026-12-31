@@ -377,25 +377,47 @@ namespace {
     // The canceller alone at 16 kHz, hop 128, 1024 taps.
     // @relation(CAF-CANCELLER-056, scope=function)
     TEST(suppressor_chain, NotchAtAHopOf8msIsClosed) {
-        const itu::rate_setup          rs{16000.0, 128, 1024, false};
-        const std::vector<double>      path = itu::compliance_path(itu::room::cabin, rs);
-        const std::vector<double>      x    = css(12, rs.fs);
-        itu::chain_numbers<double>     n    = itu::chain_config<double>(rs);
-        itu::raw_canceller_dut<double> with(n, rs);
-        const itu::chain_run           a = itu::run_chain(with, path, rs.hop, x);
-        const itu::erl_reader          ea(a.echo, a.out, rs.fs);
+        const itu::rate_setup      rs{16000.0, 128, 1024, false};
+        const std::vector<double>  path = itu::compliance_path(itu::room::cabin, rs);
+        const std::vector<double>  x    = css(12, rs.fs);
+        itu::chain_numbers<double> n    = itu::chain_config<double>(rs);
+        // Keep both historical MuTap arms and their original thresholds.
+        // The newer correction also improves the negative control in isolation.
+        using reference = itu::chain_of<double, cat_af::kalman, 128, 8, false, cat_af::kalman_policy::mutap_reference>;
+        reference             with(n);
+        const itu::chain_run  a = itu::run_chain(with, path, rs.hop, x);
+        const itu::erl_reader ea(a.echo, a.out, rs.fs);
         n.canceller.novelty_smoothing = 0.0;
         n.canceller.novelty_floor     = 0.0;
         n.canceller.uncertainty_decay = 1.0;
-        itu::raw_canceller_dut<double> without(n, rs);
-        const itu::chain_run           b = itu::run_chain(without, path, rs.hop, x);
-        const itu::erl_reader          eb(b.echo, b.out, rs.fs);
+        reference             without(n);
+        const itu::chain_run  b = itu::run_chain(without, path, rs.hop, x);
+        const itu::erl_reader eb(b.echo, b.out, rs.fs);
         std::printf("[ suppressor chain ] hop 128 at 16 kHz: ERL %.2f dB by 0.6 s and %.2f by 3 s; without the "
                     "discount and the decay %.2f by 0.6 s\n",
                     ea.by(0.6), ea.by(3.0), eb.by(0.6));
         EXPECT_GE(ea.by(0.6), 12.0) << "MuTap's comment 15.5, its code here 15.67";
         EXPECT_GE(ea.by(3.0), 40.0) << "MuTap's comment 46.3, its code here 48.33";
         EXPECT_LE(eb.by(0.6), 15.0) << "MuTap's comment 8.9, its code here 8.76";
+    }
+
+    // @relation(CAF-CANCELLER-056, scope=function)
+    TEST(suppressor_chain, BoundedUpdatesRetainTheEightMillisecondBenefit) {
+        const itu::rate_setup          rs{16000.0, 128, 1024, false};
+        const auto                     path = itu::compliance_path(itu::room::cabin, rs);
+        const auto                     x    = css(12, rs.fs);
+        auto                           n    = itu::chain_config<double>(rs);
+        itu::raw_canceller_dut<double> with(n, rs);
+        const auto                     a = itu::run_chain(with, path, rs.hop, x);
+        n.canceller.novelty_smoothing    = 0;
+        n.canceller.novelty_floor        = 0;
+        n.canceller.uncertainty_decay    = 1;
+        itu::raw_canceller_dut<double> without(n, rs);
+        const auto                     b = itu::run_chain(without, path, rs.hop, x);
+        const itu::erl_reader          ea(a.echo, a.out, rs.fs), eb(b.echo, b.out, rs.fs);
+        EXPECT_GE(ea.by(0.6), 12.0);
+        EXPECT_GE(ea.by(3.0), 40.0);
+        EXPECT_GE(ea.by(0.6) - eb.by(0.6), 6.0);
     }
 
 } // namespace

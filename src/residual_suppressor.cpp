@@ -262,27 +262,6 @@ namespace detail {
     }
 
     template <typename T>
-    CAT_AF_SUPPRESSOR_SCALAR T suppressor_power(const T* x, std::size_t frames, std::size_t stride,
-                                                std::size_t refs) noexcept {
-        T power = T(0);
-        for (std::size_t r = 0; r < refs; ++r) {
-            T s = T(0);
-            for (std::size_t i = 0; i < frames; ++i) {
-                s += x[i * stride + r] * x[i * stride + r];
-            }
-            power += s;
-        }
-        return power;
-    }
-
-    template <typename T>
-    bool suppressor_receive(T& floor, T power, T ratio) noexcept {
-        const T a = power < floor ? T(0.7) : T(0.999);
-        floor += (T(1) - a) * (power - floor);
-        return power > ratio * floor + T(1e-20);
-    }
-
-    template <typename T>
     T suppressor_guard_step(T guard, T target) noexcept {
         return guard + T(0.5) * (target - guard);
     }
@@ -299,8 +278,6 @@ namespace detail {
     template void suppressor_apply<T>(catenae::complex<T>*, const catenae::complex<T>*, const suppressor_spectra<T>&,  \
                                       std::uint32_t&, std::size_t, const residual_suppressor_numbers<T>&) noexcept;    \
     template void suppressor_rotate<T>(T*, T*, std::size_t) noexcept;                                                  \
-    template T    suppressor_power<T>(const T*, std::size_t, std::size_t, std::size_t) noexcept;                       \
-    template bool suppressor_receive<T>(T&, T, T) noexcept;                                                            \
     template T    suppressor_guard_step<T>(T, T) noexcept;
 
     CAT_AF_SUPPRESSOR_INSTANTIATE(float)

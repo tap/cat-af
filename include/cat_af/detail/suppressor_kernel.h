@@ -83,16 +83,6 @@ namespace detail {
     template <typename T>
     void suppressor_rotate(T* minimum, T* previous, std::size_t bins) noexcept;
 
-    /// The references' hop power: each reference's `frames` values `stride` apart squared and
-    /// summed in order, the references' sums added in order.
-    template <typename T>
-    T suppressor_power(const T* x, std::size_t frames, std::size_t stride, std::size_t refs) noexcept;
-
-    /// MuTap's receive tracker: the floor falls fast and rises slowly toward the hop's power.
-    /// @return whether the hop is receive-active, its power past the ratio times the floor.
-    template <typename T>
-    bool suppressor_receive(T& floor, T power, T ratio) noexcept;
-
     /// The guard's gain a hop on, halfway to its target.
     template <typename T>
     T suppressor_guard_step(T guard, T target) noexcept;
@@ -113,8 +103,6 @@ namespace detail {
                                              const suppressor_spectra<T>&, std::uint32_t&, std::size_t,                \
                                              const residual_suppressor_numbers<T>&) noexcept;                          \
     extern template void suppressor_rotate<T>(T*, T*, std::size_t) noexcept;                                           \
-    extern template T    suppressor_power<T>(const T*, std::size_t, std::size_t, std::size_t) noexcept;                \
-    extern template bool suppressor_receive<T>(T&, T, T) noexcept;                                                     \
     extern template T    suppressor_guard_step<T>(T, T) noexcept;
 
     CAT_AF_SUPPRESSOR_EXTERN(float)

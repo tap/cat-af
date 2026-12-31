@@ -84,10 +84,11 @@ namespace detail {
                            std::size_t half, T a2, T q) noexcept;
 
     /// One partition's correction: W += (P / denominator) conj(U) E, and P times 1 less half the gain
-    /// times |U|^2 and the discount (1 where `discount` is null).
+    /// times |U|^2 and the discount (1 where `discount` is null). With `limit`, the denominator
+    /// for both updates is at least P / 6400.
     template <typename T>
     void canceller_correct(catenae::complex<T>* w, T* variance, const T* denominator, const catenae::complex<T>* u,
-                           const catenae::complex<T>* error, const T* discount, std::size_t half) noexcept;
+                           const catenae::complex<T>* error, const T* discount, std::size_t half, bool limit) noexcept;
 
     /// One partition's covariance between two references, the coupled Kalman core's: predicted
     /// by A^2, and its term, 2 Re(U_0 P_01 conj(U_1)), into each bin's innovation power; a
@@ -105,16 +106,23 @@ namespace detail {
     /// One partition's coupled correction of two references: each reference's own terms as
     /// `canceller_correct` forms them, then, where the covariance is not 0, its terms; the
     /// covariance downdated by the gains of both, and held to the product of the variances. The
-    /// discount is the least of the two (1 where they are null).
+    /// discount is the least of the two (1 where they are null). With `limit`, a single floor applies
+    /// to the pair, their variances and the covariance in each bin.
     template <typename T>
     void canceller_coupled_correct(catenae::complex<T>* w0, catenae::complex<T>* w1, T* variance0, T* variance1,
                                    catenae::complex<T>* covariance, const T* denominator, const catenae::complex<T>* u0,
                                    const catenae::complex<T>* u1, const catenae::complex<T>* error, const T* discount0,
-                                   const T* discount1, std::size_t half) noexcept;
+                                   const T* discount1, std::size_t half, bool limit) noexcept;
 
     /// The near-end power, smoothed by `beta` toward the error's.
     template <typename T>
     void canceller_smooth_noise(T* noise, const catenae::complex<T>* error, std::size_t half, T beta) noexcept;
+
+    /// Limit the estimate and residual independently after subtraction.
+    /// @return whether the raw powers are finite and an over-range estimate
+    /// has at most four times the microphone energy.
+    template <typename T>
+    bool canceller_safe_bank(T* estimate, T* residual, std::size_t frames, std::size_t stride, T mic) noexcept;
 
     /// The receive tracker's floor, falling fast and rising slowly, moved by a hop's power.
     /// @return whether the hop is receive-active: its power above the floor times `ratio`.
@@ -202,7 +210,7 @@ namespace detail {
     extern template void canceller_predict<T>(T*, T*, const catenae::complex<T>*, const catenae::complex<T>*,          \
                                               std::size_t, T, T) noexcept;                                             \
     extern template void canceller_correct<T>(catenae::complex<T>*, T*, const T*, const catenae::complex<T>*,          \
-                                              const catenae::complex<T>*, const T*, std::size_t) noexcept;             \
+                                              const catenae::complex<T>*, const T*, std::size_t, bool) noexcept;       \
     extern template void canceller_coupled_predict<T>(catenae::complex<T>*, T*, const catenae::complex<T>*,            \
                                                       const catenae::complex<T>*, std::size_t, T) noexcept;            \
     extern template void canceller_hold_floor<T>(T*, const T*, const catenae::complex<T>*, std::size_t,                \
@@ -210,8 +218,9 @@ namespace detail {
     extern template void canceller_coupled_correct<T>(catenae::complex<T>*, catenae::complex<T>*, T*, T*,              \
                                                       catenae::complex<T>*, const T*, const catenae::complex<T>*,      \
                                                       const catenae::complex<T>*, const catenae::complex<T>*,          \
-                                                      const T*, const T*, std::size_t) noexcept;                       \
+                                                      const T*, const T*, std::size_t, bool) noexcept;                 \
     extern template void canceller_smooth_noise<T>(T*, const catenae::complex<T>*, std::size_t, T) noexcept;           \
+    extern template bool canceller_safe_bank<T>(T*, T*, std::size_t, std::size_t, T) noexcept;                         \
     extern template bool canceller_receive<T>(T&, T, T) noexcept;                                                      \
     extern template void canceller_smooth_power<T>(T&, T, T) noexcept;                                                 \
     extern template bool canceller_shadow_wins<T>(T, T, T, T) noexcept;                                                \

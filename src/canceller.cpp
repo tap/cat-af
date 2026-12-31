@@ -12,10 +12,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <type_traits>
 
 #include "cat_af/detail/canceller_kernel.h"
 
-// Under GCC the loops are kept scalar: GCC 13 vectorizes a complex product for the Cortex-M55
+// On MVE the complex products must stay scalar under GCC. GCC 13 vectorizes a complex product for the Cortex-M55
 // into MVE's VCMUL and VCMLA, whose accumulation is fused though the core is built with
 // contraction off (the FFT FIR's float output differed on that key alone, Bench run
 // 46021806011). Clang does not vectorize them so on the targets CI builds.
@@ -184,6 +188,49 @@ namespace detail {
             return psi_eff + n.regularization;
         }
 
+        template <typename T>
+        T squared(T re, T im) noexcept {
+            return re * re + im * im;
+        }
+
+#if defined(__SOFTFP__)
+        // Return the biased binary32 exponent, ignoring the sign bit.
+        int binary_exponent(float value) noexcept {
+            std::uint32_t bits;
+            std::memcpy(&bits, &value, sizeof(bits));
+            return static_cast<int>((bits >> 23) & 255u);
+        }
+
+        // On targets with software floating point, first certify the common case by
+        // exponent bounds. With e the larger component exponent, |E|^2/16 < 2^(2e-1).
+        // Since |b|^2 <= P D, both floors are inactive if D dominates P times
+        // max(1/6400, |E|^2/16). Keep one bit of headroom for rounding.
+        template <typename T>
+        bool needs_limit(T d, T p, T er, T ei) noexcept {
+            if constexpr (std::is_same<T, float>::value) {
+                const int e = std::max(binary_exponent(er), binary_exponent(ei)) - 127;
+                return binary_exponent(d) - binary_exponent(p) <= std::max(-11, 2 * e);
+            }
+            return true;
+        }
+#endif
+
+        // Let b be the gain numerator, P the predicted variance and D the innovation
+        // power. Since |b|^2 <= P D, using at least P/6400 bounds the gain by 80.
+        // Also use at least |b E|^2/(16 D) to bound the correction by four. A large
+        // proposed change then shrinks smoothly and the filter can still learn.
+        template <typename T>
+        T correction_power(T d, T p, T numerator, T error) noexcept {
+            constexpr T k_inverse = T(1) / T(6400);
+            const T     floor     = std::max(d, p * k_inverse);
+            const T     step      = numerator * (error * T(0.0625));
+#if defined(__SOFTFP__)
+            return step > floor * d ? step / d : floor;
+#else
+            return std::max(floor, step / d);
+#endif
+        }
+
     } // namespace
 
     template <typename T>
@@ -215,34 +262,57 @@ namespace detail {
         }
     }
 
+    // On MVE an auto-vectorized complex multiply can contract despite -ffp-contract=off.
+#if defined(__ARM_FEATURE_MVE)
+#define CAT_AF_DIAGONAL CAT_AF_CANCELLER_SCALAR
+#else
+#define CAT_AF_DIAGONAL
+#endif
     template <typename T>
-    CAT_AF_CANCELLER_SCALAR void canceller_correct(catenae::complex<T>* w, T* variance, const T* denominator,
-                                                   const catenae::complex<T>* u, const catenae::complex<T>* error,
-                                                   const T* discount, std::size_t half) noexcept {
-        {
-            const T g  = variance[0] / denominator[0];
-            const T nu = discount != nullptr ? discount[0] : T(1);
-            w[0].re += g * u[0].re * error[0].re;
-            variance[0] *= T(1) - T(0.5) * g * u[0].re * u[0].re * nu;
-        }
-        {
-            const T g  = variance[half] / denominator[half];
-            const T nu = discount != nullptr ? discount[half] : T(1);
-            w[half].re += g * u[half].re * error[half].re;
-            variance[half] *= T(1) - T(0.5) * g * u[half].re * u[half].re * nu;
+    CAT_AF_DIAGONAL void canceller_correct(catenae::complex<T>* w, T* variance, const T* denominator,
+                                           const catenae::complex<T>* u, const catenae::complex<T>* error,
+                                           const T* discount, std::size_t half, bool limit) noexcept {
+#if defined(__SOFTFP__)
+        for (std::size_t k = 0; k <= half; ++k) {
+#else
+        for (const std::size_t k : {std::size_t{0}, half}) {
+            const T p  = variance[k];
+            const T u0 = u[k].re;
+            const T e  = error[k].re;
+            const T d  = denominator[k];
+            const T g  = p / (limit ? correction_power(d, p, (p * u0) * (p * u0), e * e) : d);
+            const T nu = discount != nullptr ? discount[k] : T(1);
+            w[k].re += g * u0 * e;
+            variance[k] *= T(1) - T(0.5) * g * u0 * u0 * nu;
         }
         for (std::size_t k = 1; k < half; ++k) {
-            const T g  = variance[k] / denominator[k];
-            const T ur = u[k].re;
-            const T ui = u[k].im;
-            const T er = error[k].re;
-            const T ei = error[k].im;
+#endif
+            const T ur    = u[k].re;
+            const T ui    = u[k].im;
+            const T er    = error[k].re;
+            const T ei    = error[k].im;
+            const T p     = variance[k];
+            const T d     = denominator[k];
+            bool    check = limit;
+#if defined(__SOFTFP__)
+            check = check && needs_limit(d, p, er, ei);
+#endif
+            const T g  = p / (check ? correction_power(d, p, squared(p * ur, p * ui), squared(er, ei)) : d);
             const T nu = discount != nullptr ? discount[k] : T(1);
+#if defined(__SOFTFP__)
+            if (k == 0 || k == half) {
+                w[k].re += g * ur * er;
+                variance[k] *= T(1) - T(0.5) * g * ur * ur * nu;
+                continue;
+            }
+#endif
             w[k].re += g * (ur * er + ui * ei);
             w[k].im += g * (ur * ei - ui * er);
             variance[k] *= T(1) - T(0.5) * g * (ur * ur + ui * ui) * nu;
         }
     }
+
+#undef CAT_AF_DIAGONAL
 
     // The coupled Kalman core's loops are catenae's own: the submatrix-diagonal form of Zhu, Yang,
     // Li and Shang (Interspeech 2021, their eq. 21, after Malik and Enzner's letter of 2011) in
@@ -332,87 +402,63 @@ namespace detail {
     canceller_coupled_correct(catenae::complex<T>* w0, catenae::complex<T>* w1, T* variance0, T* variance1,
                               catenae::complex<T>* covariance, const T* denominator, const catenae::complex<T>* u0,
                               const catenae::complex<T>* u1, const catenae::complex<T>* error, const T* discount0,
-                              const T* discount1, std::size_t half) noexcept {
-        for (const std::size_t k : {std::size_t{0}, half}) { // DC and Nyquist: real
-            const T p0  = variance0[k];
-            const T p1  = variance1[k];
-            const T c   = covariance[k].re;
-            const T d   = denominator[k];
-            const T nu  = least_discount(discount0, discount1, k);
-            const T u0r = u0[k].re;
-            const T u1r = u1[k].re;
-            const T er  = error[k].re;
-            const T g0  = p0 / d;
-            const T g1  = p1 / d;
-            w0[k].re += g0 * u0r * er;
-            w1[k].re += g1 * u1r * er;
-            T       v0  = p0 * (T(1) - T(0.5) * g0 * u0r * u0r * nu);
-            T       v1  = p1 * (T(1) - T(0.5) * g1 * u1r * u1r * nu);
-            const T inv = T(1) / d;
-            const T h   = T(0.5) * nu * inv;
-            T       x0  = p0 * u0r; // the gains' numerators, P conj(U)
-            T       x1  = p1 * u1r;
-            if (!is_zero(c)) {
-                const T y0 = c * u1r; // P_01 conj(U_1)
-                const T y1 = c * u0r; // conj(P_01) conj(U_0)
-                w0[k].re += inv * (y0 * er);
-                w1[k].re += inv * (y1 * er);
-                v0 -= h * (T(2) * p0 * (u0r * y0) + y0 * y0);
-                v1 -= h * (T(2) * p1 * (u1r * y1) + y1 * y1);
-                x0 += y0;
-                x1 += y1;
+                              const T* discount1, std::size_t half, bool limit) noexcept {
+        // Both references use the same innovation, including at the two real endpoints.
+        for (std::size_t k = 0; k <= half; ++k) {
+            const T p0    = variance0[k];
+            const T p1    = variance1[k];
+            const T c0    = covariance[k].re;
+            const T c1    = covariance[k].im;
+            const T nu    = least_discount(discount0, discount1, k);
+            const T u0r   = u0[k].re;
+            const T u0i   = u0[k].im;
+            const T u1r   = u1[k].re;
+            const T u1i   = u1[k].im;
+            const T er    = error[k].re;
+            const T ei    = error[k].im;
+            const T y0r   = c0 * u1r + c1 * u1i;
+            const T y0i   = c1 * u1r - c0 * u1i;
+            const T y1r   = c0 * u0r - c1 * u0i;
+            const T y1i   = -(c0 * u0i) - c1 * u0r;
+            const T x0r   = p0 * u0r + y0r;
+            const T x0i   = -(p0 * u0i) + y0i;
+            const T x1r   = p1 * u1r + y1r;
+            const T x1i   = -(p1 * u1i) + y1i;
+            T       d     = denominator[k];
+            bool    check = limit;
+#if defined(__SOFTFP__)
+            check = check && needs_limit(d, std::max(p0, p1), er, ei);
+#endif
+            if (check) {
+                // A silent uncorrelated channel contributes neither a gain nor its floor.
+                T p = std::max(p0, p1);
+                if (is_zero(c0) && is_zero(c1)) {
+                    if (is_zero(u0r) && is_zero(u0i)) {
+                        p = p1;
+                    }
+                    else if (is_zero(u1r) && is_zero(u1i)) {
+                        p = p0;
+                    }
+                }
+                d = correction_power(d, p, std::max(squared(x0r, x0i), squared(x1r, x1i)), squared(er, ei));
             }
-            T cr = c - h * (x0 * x1);
-            T ci = T(0);
-            hold_covariance(cr, ci, v0, v1);
-            variance0[k]     = v0;
-            variance1[k]     = v1;
-            covariance[k].re = cr;
-        }
-        for (std::size_t k = 1; k < half; ++k) {
-            const T p0  = variance0[k];
-            const T p1  = variance1[k];
-            const T c0  = covariance[k].re;
-            const T c1  = covariance[k].im;
-            const T d   = denominator[k];
-            const T nu  = least_discount(discount0, discount1, k);
-            const T u0r = u0[k].re;
-            const T u0i = u0[k].im;
-            const T u1r = u1[k].re;
-            const T u1i = u1[k].im;
-            const T er  = error[k].re;
-            const T ei  = error[k].im;
-            const T g0  = p0 / d;
-            const T g1  = p1 / d;
-            w0[k].re += g0 * (u0r * er + u0i * ei);
+            const T    g0   = p0 / d;
+            const T    g1   = p1 / d;
+            const bool edge = k == 0 || k == half;
+            w0[k].re += edge ? g0 * u0r * er : g0 * (u0r * er + u0i * ei);
             w0[k].im += g0 * (u0r * ei - u0i * er);
-            w1[k].re += g1 * (u1r * er + u1i * ei);
+            w1[k].re += edge ? g1 * u1r * er : g1 * (u1r * er + u1i * ei);
             w1[k].im += g1 * (u1r * ei - u1i * er);
-            T       v0  = p0 * (T(1) - T(0.5) * g0 * (u0r * u0r + u0i * u0i) * nu);
-            T       v1  = p1 * (T(1) - T(0.5) * g1 * (u1r * u1r + u1i * u1i) * nu);
             const T inv = T(1) / d;
             const T h   = T(0.5) * nu * inv;
-            T       x0r = p0 * u0r; // the gains' numerators, P conj(U)
-            T       x0i = -(p0 * u0i);
-            T       x1r = p1 * u1r;
-            T       x1i = -(p1 * u1i);
-            if (!is_zero(c0) || !is_zero(c1)) {
-                const T y0r = c0 * u1r + c1 * u1i; // P_01 conj(U_1)
-                const T y0i = c1 * u1r - c0 * u1i;
-                const T y1r = c0 * u0r - c1 * u0i; // conj(P_01) conj(U_0)
-                const T y1i = -(c0 * u0i) - c1 * u0r;
-                w0[k].re += inv * (y0r * er - y0i * ei);
-                w0[k].im += inv * (y0r * ei + y0i * er);
-                w1[k].re += inv * (y1r * er - y1i * ei);
-                w1[k].im += inv * (y1r * ei + y1i * er);
-                // |x|^2 less the own term's: 2 Re(P conj(U) conj(y)) + |y|^2
-                v0 -= h * (T(2) * p0 * (u0r * y0r - u0i * y0i) + (y0r * y0r + y0i * y0i));
-                v1 -= h * (T(2) * p1 * (u1r * y1r - u1i * y1i) + (y1r * y1r + y1i * y1i));
-                x0r += y0r;
-                x0i += y0i;
-                x1r += y1r;
-                x1i += y1i;
-            }
+            w0[k].re += inv * (y0r * er - y0i * ei);
+            w0[k].im += inv * (y0r * ei + y0i * er);
+            w1[k].re += inv * (y1r * er - y1i * ei);
+            w1[k].im += inv * (y1r * ei + y1i * er);
+            T v0 = p0 * (T(1) - (edge ? T(0.5) * g0 * u0r * u0r : T(0.5) * g0 * (u0r * u0r + u0i * u0i)) * nu);
+            T v1 = p1 * (T(1) - (edge ? T(0.5) * g1 * u1r * u1r : T(0.5) * g1 * (u1r * u1r + u1i * u1i)) * nu);
+            v0 -= h * (T(2) * p0 * (u0r * y0r - u0i * y0i) + squared(y0r, y0i));
+            v1 -= h * (T(2) * p1 * (u1r * y1r - u1i * y1i) + squared(y1r, y1i));
             T cr = c0 - h * (x0r * x1r + x0i * x1i); // P_01 less (nu / 2) x_0 conj(x_1) / D
             T ci = c1 - h * (x0i * x1r - x0r * x1i);
             hold_covariance(cr, ci, v0, v1);
@@ -433,6 +479,26 @@ namespace detail {
             const T ei = error[k].im;
             noise[k]   = beta * noise[k] + one_beta * (er * er + ei * ei);
         }
+    }
+
+    // A clipped echo can have a valid prediction above full scale. Compare
+    // power before limiting the two channels independently, after subtraction.
+    template <typename T>
+    CAT_AF_CANCELLER_SCALAR bool canceller_safe_bank(T* estimate, T* residual, std::size_t frames, std::size_t stride,
+                                                     T mic) noexcept {
+        const auto limit_output = [](T x) { return std::abs(x) > T(1) ? std::copysign(T(1), x) : x; };
+        T          power        = T(0);
+        T          error        = T(0);
+        bool       over         = false;
+        for (std::size_t i = 0; i < frames * stride; i += stride) {
+            const T x = estimate[i], d = residual[i];
+            power += x * x;
+            error += d * d;
+            over        = over || std::abs(x) > T(1);
+            estimate[i] = limit_output(x);
+            residual[i] = limit_output(d);
+        }
+        return power + error <= std::numeric_limits<T>::max() && (!over || power <= T(4) * mic);
     }
 
     template <typename T>
@@ -622,7 +688,7 @@ namespace detail {
     template void canceller_predict<T>(T*, T*, const catenae::complex<T>*, const catenae::complex<T>*, std::size_t, T, \
                                        T) noexcept;                                                                    \
     template void canceller_correct<T>(catenae::complex<T>*, T*, const T*, const catenae::complex<T>*,                 \
-                                       const catenae::complex<T>*, const T*, std::size_t) noexcept;                    \
+                                       const catenae::complex<T>*, const T*, std::size_t, bool) noexcept;              \
     template void canceller_coupled_predict<T>(catenae::complex<T>*, T*, const catenae::complex<T>*,                   \
                                                const catenae::complex<T>*, std::size_t, T) noexcept;                   \
     template void canceller_hold_floor<T>(T*, const T*, const catenae::complex<T>*, std::size_t,                       \
@@ -630,8 +696,9 @@ namespace detail {
     template void canceller_coupled_correct<T>(catenae::complex<T>*, catenae::complex<T>*, T*, T*,                     \
                                                catenae::complex<T>*, const T*, const catenae::complex<T>*,             \
                                                const catenae::complex<T>*, const catenae::complex<T>*, const T*,       \
-                                               const T*, std::size_t) noexcept;                                        \
+                                               const T*, std::size_t, bool) noexcept;                                  \
     template void canceller_smooth_noise<T>(T*, const catenae::complex<T>*, std::size_t, T) noexcept;                  \
+    template bool canceller_safe_bank<T>(T*, T*, std::size_t, std::size_t, T) noexcept;                                \
     template bool canceller_receive<T>(T&, T, T) noexcept;                                                             \
     template void canceller_smooth_power<T>(T&, T, T) noexcept;                                                        \
     template bool canceller_shadow_wins<T>(T, T, T, T) noexcept;                                                       \
