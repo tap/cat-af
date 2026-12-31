@@ -90,7 +90,7 @@ def check(hop, mode):
     print(f"{mode}, {hop} frames passed the impulse, alignment, reset, lag and drain checks.")
 
 
-def check_selective(hop):
+def check_selective(hop, mode):
     """Check the aligned send against both known components, including polarity."""
     rng = np.random.default_rng(532)
     n = 38400
@@ -100,7 +100,7 @@ def check_selective(hop):
     local = np.convolve(rng.uniform(-1, 1, n), [.25, .5, .25], "same")
 
     def send(mic):
-        y, t = run(hop, np.column_stack([render, mic]), "selective")
+        y, t = run(hop, np.column_stack([render, mic]), mode)
         assert not t[:4].any() and t[11] == 0, t
         return y.astype(float)
 
@@ -151,16 +151,86 @@ def check_selective(hop):
     # A fault after the single-tap path has locked must clear its queued send.
     z = np.column_stack([render, first]).astype("<f4")
     z[change, 0] = np.inf
-    y, t = run(hop, z, "selective")
+    y, t = run(hop, z, mode)
     assert t[0] == 1 and t[3] == 2, t
     np.testing.assert_array_equal(y[change-hop:change+hop], z[change-hop:change+hop, 1])
-    clean, _ = run(hop, z[change+hop:], "selective")
+    clean, _ = run(hop, z[change+hop:], mode)
     np.testing.assert_array_equal(y[change+hop:], clean)
-    print(f"selective, {hop} frames passed the reflection, path change and double-talk checks.")
+    print(f"{mode}, {hop} frames passed the reflection, path change and double-talk checks.")
+
+
+def check_adaptive(hop):
+    """Require echo reduction and a correctly signed local component on the same send."""
+    rng = np.random.default_rng(971)
+    count = 80000
+    switch = 40960
+    smooth = [.25, .5, .25]
+    render = np.convolve(rng.uniform(-.21, .21, count), smooth, "same")
+    voice = np.convolve(rng.uniform(-1, 1, count), smooth, "same")
+
+    def room(source):
+        taps = rng.normal(size=560) * np.exp(-np.arange(560) / 110)
+        taps[0] = .9 * np.linalg.norm(taps)
+        echo = np.convolve(source, np.r_[np.zeros(153), taps])[:count]
+        return echo * .46 / np.linalg.norm(taps)
+
+    def send(mic):
+        y, t = run(hop, np.column_stack([render, mic]), "adaptive")
+        assert not t[:4].any() and t[11] == 0, t
+        return y.astype(float)
+
+    def reduction(target, residual):
+        return 20 * np.log10(np.linalg.norm(target) / max(np.linalg.norm(residual), 1e-12))
+
+    # The simulated nonlinearities differ from every candidate transfer curve.
+    linear = room(render)
+    soft = room(.14 * np.tanh(render / .14))
+    clipped = room(np.clip(render, -.067, .067))
+    moved = linear.copy()
+    moved[switch:] = room(render)[switch:]
+    noise = rng.normal(0, .0004, count)
+    for kind, echo in (("linear", linear), ("soft", soft), ("clip", clipped), ("moved", moved)):
+        mic = echo + noise
+        y = send(mic)
+        # A clean loudspeaker should retain the linear startup behavior.
+        if kind == "linear":
+            startup = reduction(echo[:16000], y[:16000])
+            assert startup > 30, (hop, kind, startup)
+        q = slice(switch, switch + 16000)
+        loss = reduction(echo[q], y[q])
+        assert loss > 30, (hop, kind, loss)
+        settled = reduction(echo[-16000:], y[-16000:])
+        assert settled > 25, (hop, kind, settled)
+
+        # Start together, then allow time to learn before a second
+        # quiet utterance. A dry send and an unconditional mute both fail.
+        local = voice * np.std(echo) / np.std(voice) * .5
+        mic[:16000] += local[:16000]
+        mic[-4800:] += local[-4800:]
+        y = send(mic)
+        for q, max_echo, min_snr in ((slice(0, 1600), .7, -4), (slice(-4800, None), .1, 8)):
+            sources = np.column_stack([local[q], echo[q]])
+            gain, leakage = np.linalg.lstsq(sources, y[q], rcond=None)[0]
+            snr = reduction(local[q], local[q] - y[q])
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, kind, q, gain)
+            assert abs(leakage) < max_echo and snr > min_snr, (hop, kind, q, leakage, snr)
+
+    # Invalidate an active bank. No old room, transfer curve or speech hold
+    # may survive coordinated recovery, even if the next stream is unrelated.
+    z = np.column_stack([render, clipped + noise]).astype("<f4")
+    z[switch, 0] = np.nan
+    z[switch+hop:, 1] = linear[switch+hop:]
+    y, t = run(hop, z, "adaptive")
+    assert t[0] == 1 and t[3] == 2, t
+    clean, _ = run(hop, z[switch+hop:], "adaptive")
+    np.testing.assert_array_equal(y[switch+hop:], clean)
+    print(f"adaptive, {hop} frames passed nonlinear, recovery and weak local speech checks.")
 
 
 if __name__ == "__main__":
     for size in (128, 256):
-        for response in ("protect", "selective"):
+        for response in ("protect", "selective", "adaptive"):
             check(size, response)
-        check_selective(size)
+        for response in ("selective", "adaptive"):
+            check_selective(size, response)
+        check_adaptive(size)

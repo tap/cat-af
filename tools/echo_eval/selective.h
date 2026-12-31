@@ -18,7 +18,7 @@ namespace echo_eval {
     // Combine a lag-aligned render reference with the linear residual. The
     // reference follows the dominant early reflection, independently of the
     // adaptive filter's longer tail. No oracle delay or talk labels.
-    template <std::size_t H>
+    template <std::size_t H, bool Adaptive = false>
     class selective_send {
         static_assert(H == 128 || H == 256);
         static constexpr std::size_t N = 2 * H, history = 2048;
@@ -44,6 +44,7 @@ namespace echo_eval {
         float       estimate_power{}, error_power{}, estimate_error{}, leakage{1};
         std::size_t recovery{}, reliable{}, near_hold{}, echo_hold{};
         bool        learned{};
+        std::size_t since_render{}, voice_hold{};
 
         // A nearly exact scalar path can be subtracted without masking a
         // weak voice. Queue one hop to match the overlap-add delay.
@@ -217,6 +218,43 @@ namespace echo_eval {
             return near_hold ? 1.f : local;
         }
 
+        // A voice can lead the first acoustic return. Only use samples in
+        // the current frame that precede a credible lag, leaving 1 ms for
+        // delay error. Hold this evidence through the start of the phrase.
+        bool before_return() const noexcept {
+            if (!since_render || since_render > history || lag <= 32 || confidence <= .30f)
+                return false;
+            float       energy_sum = 0;
+            std::size_t samples    = 0;
+            for (std::size_t i = 0; i < N; ++i) {
+                if (since_render + i >= N && since_render + i + 16 < N + lag) {
+                    energy_sum += square(mic[i]);
+                    ++samples;
+                }
+            }
+            return samples >= 16 && energy_sum > float(samples) * 1.7e-6f;
+        }
+
+        bool protect_voice(const evidence& e) noexcept {
+            if constexpr (!Adaptive)
+                return false;
+            // Once enough successful predictions are available, defer to
+            // the established double-talk detector in local_confidence.
+            if (reliable > 5400) {
+                voice_hold = 0;
+                return false;
+            }
+            if (before_return())
+                voice_hold = 16000;
+            // A new local sound can also arrive after echo begins. Require
+            // both spectral excess and poor agreement with the delayed render
+            // before extending protection for half a second.
+            if (e.mic > H * H * 5.e-6f && e.excess > .045f && e.similarity < .74f && confidence < .5f && e.ratio > .10f)
+                voice_hold = std::max<std::size_t>(voice_hold, 8000);
+            voice_hold = tick(voice_hold);
+            return voice_hold > 0;
+        }
+
         bool suppress() noexcept {
             const auto e = measure();
             if (confidence > .45f || (confidence > .30f && e.similarity > .77f))
@@ -227,11 +265,17 @@ namespace echo_eval {
             float echo = echo_hold ? 1.f : unit((confidence - .33f) * 6.f);
             if (!learned && e.similarity < .88f)
                 echo *= unit((confidence - .35f) * 7.f);
-            const float local = local_confidence(e);
+            float      local = local_confidence(e);
+            const bool voice = protect_voice(e);
+            if (voice && e.error > H * H * 1.e-6f)
+                local = 1;
 
             // Prefer the linear residual unless subtraction is making things
             // worse. Bootstrap with a bounded, signed single-reflection fit.
-            const float     use_model   = learned ? unit((2.f - e.ratio) * 2.f) : 0.f;
+            // With early voice evidence, use a partial prediction as soon
+            // as it reduces error, before the tighter convergence test.
+            const float     early       = voice ? unit((.98f - e.ratio) * 3.f) : 0.f;
+            const float     use_model   = learned ? unit((2.f - e.ratio) * 2.f) : early;
             const float     direct_gain = unit((confidence - .23f) * 6.f) * path;
             const float     budget      = std::min(leakage, .05f);
             const float     near        = unit((e.excess - .06f) * 4.f);
@@ -247,8 +291,9 @@ namespace echo_eval {
                     (candidate + noise) / (candidate + noise + 2.f * budget * envelope[k] * (1.f - near));
                 const float retain =
                     learned ? std::max(mask, .87f * unit((e.peak - .25f) * 4.f)) : (.98f + .02f * mask);
-                const float gain = 1.f - echo * (1.f - std::max(floor, local * retain));
-                input[k]         = {re * gain, im * gain};
+                const float gain =
+                    1.f - echo * (1.f - std::max(floor, local * (voice ? std::max(.95f, retain) : retain)));
+                input[k] = {re * gain, im * gain};
             }
             return (local > .5f || echo < .5f) && e.mic > H * H * 1.e-6f;
         }
@@ -327,12 +372,22 @@ namespace echo_eval {
                 window[i] = std::sin(3.14159265f * (float(i) + .5f) / float(N));
         }
 
+        // A replacement has already beaten the old model. Keep the
+        // overlap-add and render histories intact while its tail adapts.
+        void relearn() noexcept {
+            reliable = near_hold = 0;
+            leakage              = 1;
+            estimate_power = error_power = estimate_error = 0;
+            recovery                                      = 3200;
+        }
+
         bool trained() const noexcept {
             return learned && recovery == 0;
         }
 
         void reset() noexcept {
             // Spectra and scratch arrays are completely overwritten each hop.
+            since_render = voice_hold = 0;
             stable = fixed_lag = remaining = 0;
             queued = learned = false;
             fixed_gain       = 0;
@@ -360,6 +415,11 @@ namespace echo_eval {
                 error[i + H]                  = stages[3 * i + 1];
                 render[history + H + 1 + i]   = in[2 * i];
                 whitened[history + H + 1 + i] = in[2 * i] - .95f * render[history + H + i];
+            }
+            if constexpr (Adaptive) {
+                if (since_render
+                    || std::any_of(render.end() - H, render.end(), [](float x) { return std::abs(x) > 1.e-7f; }))
+                    since_render = std::min<std::size_t>(since_render + H, history + H);
             }
             track();
             analyze(render.data() + history + 1 - lag, reference);

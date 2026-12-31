@@ -15,6 +15,7 @@
 
 #include "cat_af/canceller.h"
 #include "cat_af/residual_suppressor.h"
+#include "echo_paths.h"
 #include "selective.h"
 
 namespace echo_eval {
@@ -31,30 +32,31 @@ namespace echo_eval {
 
     // A fault discards the entire hop. Never feed a rejected prediction into the
     // suppressor. A delayed dry hop covers the suppressor's priming interval too.
-    template <std::size_t H, bool Selective = false>
+    template <std::size_t H, bool Selective = false, bool Adaptive = false>
     class processor {
         static_assert(H == 128 || H == 256);
-        // Give late partitions more initial uncertainty in the longer 256-hop model.
+        static_assert(!Adaptive || Selective);
+        // At 256 samples (16 ms) the prior band is inactive. The longer
+        // model changes the number of partitions, with uniform initial variance.
         static constexpr std::size_t parts = H == 128 ? 16 : (Selective ? 12 : 4);
         using C = cat_af::canceller<float, 1, 1, H, parts, cat_af::kalman, cat_af::no_prewhitening, cat_af::no_guard, 2,
                                     cat_af::kalman_policy::normalized>;
         using S = cat_af::residual_suppressor<float, 1, 1, H, 8>;
         using block = std::array<float, H>;
         struct unused {};
-        static constexpr auto spec =
-            C::spec_type::echo(16000).with_uncertainty_decay(Selective && H == 256 ? .72f : .5f);
-        const C                                                  filter = *C::from_spec(spec);
-        std::conditional_t<Selective, selective_send<H>, unused> selector{};
-        const S               suppressor = *S::from_spec(S::spec_type::echo(16000, H));
-        typename C::state     cs{};
-        typename C::workspace cw{};
-        std::conditional_t<Selective, unused, typename S::state>     ss{};
-        std::conditional_t<Selective, unused, typename S::workspace> sw{};
-        std::array<float, 3 * H>                                     stages{};
-        block                                                        dry{};
-        bool                                                         prime{}, seen_render{};
-        const protection                                             policy;
-        const onset                                                  response;
+        static constexpr auto                                              spec   = C::spec_type::echo(16000);
+        const C                                                            filter = *C::from_spec(spec);
+        std::conditional_t<Selective, selective_send<H, Adaptive>, unused> selector{};
+        const S suppressor = *S::from_spec(S::spec_type::echo(16000, H));
+        std::conditional_t<Adaptive, echo_paths<H, C>, typename C::state> model{};
+        typename C::workspace                                             cw{};
+        std::conditional_t<Selective, unused, typename S::state>          ss{};
+        std::conditional_t<Selective, unused, typename S::workspace>      sw{};
+        std::array<float, 3 * H>                                          stages{};
+        block                                                             dry{};
+        bool                                                              prime{}, seen_render{};
+        const protection                                                  policy;
+        const onset                                                       response;
         // Cover the linear model. Search every delay on a subset of
         // microphone samples, then verify the best lag at full rate.
         static constexpr std::size_t   history = H == 128 ? 2048 : 1024;
@@ -68,7 +70,10 @@ namespace echo_eval {
         }
 
         void restart() noexcept {
-            filter.reset(cs);
+            if constexpr (Adaptive)
+                model.reset(filter);
+            else
+                filter.reset(model);
             if constexpr (Selective)
                 selector.reset();
             else
@@ -122,27 +127,53 @@ namespace echo_eval {
             return filter;
         }
 
-        bool predict(const std::array<float, H * 2>& in) noexcept {
-            const auto before = cs.guard.projections;
-            if (predictor().run(cs, cw, in, stages) != H)
+        bool checked_prediction(const C& design, typename C::state& state, const std::array<float, 2 * H>& in,
+                                std::array<float, 3 * H>& prediction) noexcept {
+            const auto before = state.guard.projections;
+            if (design.run(state, cw, in, prediction) != H)
                 return false;
-            stats.tap_projections += cs.guard.projections - before;
-            if (cs.guard.rejected != 0 || cs.counters[0].non_finite || !powers(cs.variance)
-                || !powers(cs.shadow.variance) || !powers(cs.noise) || !powers(cs.shadow_noise))
+            stats.tap_projections += state.guard.projections - before;
+            if (state.guard.rejected != 0 || state.counters[0].non_finite || !powers(state.variance)
+                || !powers(state.shadow.variance) || !powers(state.noise) || !powers(state.shadow_noise))
                 return false;
             bool good = true;
             for (std::size_t i = 0; i < H; ++i) {
-                const float a = stages[3 * i + 2], b = cw.estimate[i];
+                const float a = prediction[3 * i + 2], b = cw.estimate[i];
                 stats.main_peak   = std::max(stats.main_peak, std::abs(a));
                 stats.shadow_peak = std::max(stats.shadow_peak, std::abs(b));
                 if (!std::isfinite(a) || !std::isfinite(b))
                     ++stats.nonfinite;
                 seen_render = seen_render || std::abs(in[2 * i]) > 1e-7f;
-                good        = good && valid(a) && valid(b) && valid(stages[3 * i + 1]) && valid(cw.residual[i]);
+                good        = good && valid(a) && valid(b) && valid(prediction[3 * i + 1]) && valid(cw.residual[i]);
             }
             if (!good)
                 return false;
-            return policy == protection::detect || (constrain(cs.filter) && constrain(cs.shadow.filter));
+            return policy == protection::detect || (constrain(state.filter) && constrain(state.shadow.filter));
+        }
+
+        const typename C::state& active() const noexcept {
+            if constexpr (Adaptive)
+                return model.active();
+            else
+                return model;
+        }
+
+        bool predict(const std::array<float, H * 2>& in) noexcept {
+            if constexpr (Adaptive) {
+                auto check = [this](const C& design, typename C::state& state, const auto& ref, auto& out) {
+                    return checked_prediction(design, state, ref, out);
+                };
+                return model.predict(filter, predictor(), in, stages, check, selector);
+            }
+            else
+                return checked_prediction(predictor(), model, in, stages);
+        }
+
+        const std::array<float, 2 * H>& reference(const std::array<float, 2 * H>& in) const noexcept {
+            if constexpr (Adaptive)
+                return model.reference();
+            else
+                return in;
         }
 
         // Retain local evidence through the end of an onset. If a stale
@@ -214,7 +245,7 @@ namespace echo_eval {
         float local_confidence(const std::array<float, H * 2>& in) noexcept {
             if (response == onset::original || !seen_render)
                 return 0;
-            if (active_frames >= 4000 || cs.counters[0].latched) {
+            if (active_frames >= 4000 || active().counters[0].latched) {
                 return sustained(in);
             }
             std::copy(render.begin() + H, render.end(), render.begin());
@@ -270,13 +301,13 @@ namespace echo_eval {
 
         bool send(const std::array<float, 2 * H>& in, block& out, bool rendered) noexcept {
             if constexpr (Selective) {
-                if (selector.process(in, stages, out) && rendered)
+                if (selector.process(reference(in), stages, out) && rendered)
                     ++stats.local_hops;
             }
             else {
                 // Silence can produce a ratio close to one in the suppressor.
                 // Do not let that counter arm the receive guard independently.
-                if (!cs.counters[0].latched)
+                if (!active().counters[0].latched)
                     ss.counters[0].converge_count = 0;
                 if (suppressor.run(ss, sw, stages, out) != H || ss.counters[0].non_finite || !powers(ss.floor_power))
                     return false;
@@ -317,7 +348,7 @@ namespace echo_eval {
             return stats;
         }
         auto reading() const noexcept {
-            return C::reading(cs);
+            return C::reading(active());
         }
 
         void process(const std::array<float, H * 2>& in, block& out) noexcept {

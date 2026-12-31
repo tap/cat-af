@@ -5,12 +5,12 @@
 
 #include "protected_echo.h"
 
-template <std::size_t H, bool Selective = false>
+template <std::size_t H, bool Selective = false, bool Adaptive = false>
 int run(echo_eval::protection how, echo_eval::onset mode, bool drain) {
-    static echo_eval::processor<H, Selective> p(how, mode);
-    std::array<float, 2 * H>                  in{};
-    std::array<float, H>                      out{};
-    std::size_t                               tail = 0;
+    static echo_eval::processor<H, Selective, Adaptive> p(how, mode);
+    std::array<float, 2 * H>                            in{};
+    std::array<float, H>                                out{};
+    std::size_t                                         tail = 0;
     for (;;) {
         const auto bytes = std::fread(in.data(), 1, sizeof(float) * 2 * H, stdin);
         if (bytes % (2 * sizeof(float)) != 0)
@@ -42,6 +42,23 @@ int run(echo_eval::protection how, echo_eval::onset mode, bool drain) {
 }
 
 
+template <std::size_t H>
+int dispatch(echo_eval::protection p, const char* name, bool drain) {
+    using echo_eval::onset;
+    if (!std::strcmp(name, "adaptive"))
+        return run<H, true, true>(p, onset::protect, drain);
+    if (!std::strcmp(name, "selective"))
+        return run<H, true>(p, onset::protect, drain);
+    if (!std::strcmp(name, "protect"))
+        return run<H>(p, onset::protect, drain);
+    if (!std::strcmp(name, "release"))
+        return run<H>(p, onset::release, drain);
+    if (!std::strcmp(name, "original"))
+        return run<H>(p, onset::original, drain);
+    return 2;
+}
+
+
 int main(int argc, char** argv) {
     using echo_eval::protection;
     const bool drain = argc > 1 && std::strcmp(argv[argc - 1], "--drain") == 0;
@@ -58,25 +75,10 @@ int main(int argc, char** argv) {
         else
             return 2;
     }
-    auto mode = echo_eval::onset::protect;
-    if (argc == 4) {
-        if (!std::strcmp(argv[3], "selective")) {
-            if (!std::strcmp(argv[1], "128"))
-                return run<128, true>(p, mode, drain);
-            if (!std::strcmp(argv[1], "256"))
-                return run<256, true>(p, mode, drain);
-            return 2;
-        }
-        if (!std::strcmp(argv[3], "release"))
-            mode = echo_eval::onset::release;
-        else if (!std::strcmp(argv[3], "original"))
-            mode = echo_eval::onset::original;
-        else if (std::strcmp(argv[3], "protect"))
-            return 2;
-    }
+    const char* mode = argc == 4 ? argv[3] : "protect";
     if (!std::strcmp(argv[1], "128"))
-        return run<128>(p, mode, drain);
+        return dispatch<128>(p, mode, drain);
     if (!std::strcmp(argv[1], "256"))
-        return run<256>(p, mode, drain);
+        return dispatch<256>(p, mode, drain);
     return 2;
 }

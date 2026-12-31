@@ -1,6 +1,6 @@
 # Mono echo cancellation experiment
 
-**Keep this processor offline.** The default 16 kHz processor protects many local speech onsets by passing some of the microphone through. That also passes echo. A full-level send can conceal weak speech or a failed canceller. The opt-in `selective` mode estimates which parts of the residual to retain. Both comparisons use development data and do not establish WebRTC parity.
+**Keep this processor offline.** The default 16 kHz processor protects many local speech onsets by passing some of the microphone through. That also passes echo. A full-level send can conceal weak speech or a failed canceller. The opt-in `selective` mode estimates which parts of the residual to retain. The opt-in `adaptive` mode also estimates loudspeaker distortion and can replace a stale room model. These comparisons use development data and do not establish WebRTC parity.
 
 ## What runs where
 
@@ -10,6 +10,7 @@
 | 16 kHz example and corresponding C entries | `kalman_policy::normalized`, 256 × 4 | Existing suppressor in the chain |
 | Tool controls | Normalized, 128 × 16 or 256 × 4 | Additional checks, coordinated restart and experimental onset handling |
 | Tool `selective` | Normalized, 128 × 16 or 256 × 12 | Lag tracking, transient protection and spectral suppression |
+| Tool `adaptive` | Same geometry as `selective`, seven candidate transfer curves and a temporary room filter | Selective suppression with extra voice protection during acquisition |
 | `kalman_policy::mutap_reference` | Historical correction for numerical controls only | No new protection |
 
 The 48 kHz example retains the default policy. Rebuild C++ consumers because the template signature changed. The C API declarations and table values are unchanged. Query allocation sizes again. On the tested host the 16 kHz chain and canceller each need eight more state bytes, now 100720 and 36112 respectively. Old capacities failed initialization. The 48 kHz sizes were unchanged.
@@ -32,6 +33,7 @@ BUILD="$PWD/build" sh tools/echo_eval/build.sh run /tmp/echo-eval
 python3 tools/echo_eval/check.py /tmp/echo-eval
 /tmp/echo-eval 128 detect protect --drain < render-mic.f32 > send.f32
 /tmp/echo-eval 256 detect selective --drain < render-mic.f32 > selective.f32
+/tmp/echo-eval 256 detect adaptive --drain < render-mic.f32 > adaptive.f32
 ```
 
 Input consists of interleaved render and microphone samples in normalized native float32. The regression script uses a little-endian host. Output is mono float32 delayed one hop. For N > 0 the default writes N samples and `--drain` writes N + H. Discard exactly H leading samples on a drained run to align all N outputs. An incomplete pair is an error.
@@ -39,8 +41,9 @@ Input consists of interleaved render and microphone samples in normalized native
 - Choose hop `128` or `256`. The model lengths differ, so this comparison changes both timing and path coverage.
 - `detect` is the default. `combined` adds the experimental unit-energy projection.
 - `original` omits the local intervention. `release` lifts the receive guard according to confidence. The default `protect` can also blend in up to 90% delayed mic. These three modes coordinate the suppressor latch with the canceller.
-- `selective` replaces that suppressor and dry blend, keeping the same one-hop delay and fault recovery. The 256-sample version triples the number of partitions and raises the uncertainty decay from 0.5 to 0.72. The 128-sample version keeps its original filter length and prior.
-- Standard error gives one CSV record in this order — invalid inputs, model faults, send faults, dry hops, energy projections, peak main estimate, peak shadow estimate, peak output, final latch, current rescues, tap projections, nonfinite events, pre-intervention send peak, local hops and release hops. Rejected core estimates do not enter the reported peaks. Inspect fault counts too. In `selective`, the raw peak is the candidate send before fault substitution, local hops count active frames with local evidence or a weak echo match, and release hops stay zero.
+- `selective` replaces that suppressor and dry blend, keeping the same one-hop delay and fault recovery. The 256-sample version triples the number of partitions. At 16 ms the 6–12 ms prior band is inactive, so both 256-sample designs use uniform initial variance. The previous explicit 0.72 setting had no effect. The 128-sample version keeps its original filter length and prior.
+- `adaptive` starts with a linear speaker. It runs six additional room filters driven by soft and hard limiting at three levels. The one-hop alignment and fault response stay the same.
+- Standard error gives one CSV record in this order — invalid inputs, model faults, send faults, dry hops, energy projections, peak main estimate, peak shadow estimate, peak output, final latch, current rescues, tap projections, nonfinite events, pre-intervention send peak, local hops and release hops. Rejected core estimates do not enter the reported peaks. Inspect fault counts too. In `adaptive`, the latch and rescues describe the current filter. The model peak and projection counters cover all predictors. In both spectral modes, the raw peak is the candidate send before fault substitution, local hops count active frames with local evidence or a weak echo match, and release hops stay zero.
 
 ## Default protect mode
 
@@ -79,11 +82,33 @@ The 256-sample candidate closes most of the long-path gap and improves initial r
 
 - All 72 active onset level checks passed. In the 100 ms direct mixtures at +6 and +12 dB speech-to-echo ratios, fitting the two known sources together gave 3.15–14.31 dB preferential rejection across group medians. This measures aligned components only. Distortion can remain outside both fits.
 - An additional 96 windows per hop used the same speakers, four simulated paths and local bursts at 0, −6, −12 and +6 dB relative to active echo. Worst fitted voice gains were −2.58 and −2.39 dB. Worst waveform signal-to-error ratios were only 3.13 and 4.29 dB. These development windows share audio and filter state.
-- `check.py` uses deterministic synthetic fixtures without speech downloads. It runs the existing checks against both modes, requires over 20 dB early attenuation on two reflections and checks signed local gain within 3 dB, echo gain below 0.1 in magnitude and total error below 0.7 times local RMS on simultaneous-source probes. It also exercises disconnection, delay and polarity changes, weak speech and a fault after direct-path lock.
+- `check.py` uses deterministic synthetic fixtures without speech downloads. It runs the existing checks against `protect`, `selective` and `adaptive`, requires over 20 dB early attenuation on two reflections and checks signed local gain within 3 dB, echo gain below 0.1 in magnitude and total error below 0.7 times local RMS on simultaneous-source probes. It also exercises disconnection, delay and polarity changes, weak speech and a fault after direct-path lock.
+
+## Adaptive loudspeaker and room models
+
+**Use this mode for offline experiments only.** The filters model a static loudspeaker nonlinearity followed by a linear acoustic path. At normalized levels of 1/16, 1/8 and 1/4, each pair tests a hard limiter and a smooth curve `x / sqrt(1 + (x / level)^2)`. The microphone is unchanged. A single transform and gain stage follows the selected model. All filters share one scratch workspace, with separate state. The optional `combined` projection and the full prediction checks apply to every bank. A rejected prediction restarts the whole processor.
+
+1. Compare smoothed **pre-suppression** error power on the same microphone. Wait at least 150 ms between switches. The new model must explain over 84% of mic energy, halve the error to leave the linear model, or improve on an active nonlinear model by over 20%. This keeps the send gain out of the selection decision.
+2. After at least 200 ms of good predictions, a large residual can start a fresh filter for the selected curve. Give it up to about 700 ms. Promote only after at least 50 ms and only when its recent error is below 55% of the incumbent error and 36% of mic power. Keep the render and overlap-add histories through the transition.
+3. During acquisition, listen for mic energy before the estimated return and spectral energy inconsistent with the aligned reference. Protect a likely local phrase while still subtracting a useful prediction. Once repeated predictions meet the established reliability test, use the existing double-talk detector.
+
+The following medians are absolute dB scores on the same development scenes as above. A larger value is better. Each column uses six ordered pairs with repeated speakers. The 256 model covers 192 ms with 16 ms of signal delay. The 128 model covers 128 ms with 8 ms of signal delay. Host buffering adds latency.
+
+| Measure | Selective 128 | Adaptive 128 | Selective 256 | Adaptive 256 | Desktop AEC3 1.3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Saturated loudspeaker, settled attenuation | 12.4 | 37.2 | 11.7 | 34.2 | 30.6 |
+| First second after room switch | 8.5 | 17.7 | 12.1 | 19.1 | 29.9 |
+| Short room, startup attenuation | 28.0 | 28.0 | 25.5 | 25.5 | 34.2 |
+| Short room, established double-talk spectral score | 28.8 | 28.8 | 34.2 | 34.2 | 7.1 |
+| Saturated loudspeaker, double-talk spectral score | 21.7 | 29.8 | 21.0 | 32.2 | 6.5 |
+
+Every pair improved settled attenuation on smooth saturation. At 128 samples one saturated startup still lost 6.6 dB. Recovery lags AEC3 on the room-switch median at both sizes. A static curve cannot represent all speaker behavior. The candidate uses up to eight full filter states. The library benchmarks do not measure this tool.
+
+The additional offline CI fixtures require over 30 dB attenuation in the second following a simulated room change and on stationary paths in that window. They exercise a smooth saturator and a hard clipper with knees between candidate levels. A separate run starts a local source roughly 6 dB below the echo and checks its signed fitted gain within 3 dB, residual echo coefficient and waveform error during the first 100 ms and after learning. The dry and muted controls fail these checks. A fault after clipping must clear the selected curve and all histories.
 
 ## Before promotion
 
-1. Recover saturation performance and the shorter model’s long-path loss. Repeat component and waveform scoring with independent speakers, weak local speech from cold start and nonlinear paths. Reject persistent local losses above 3 dB.
+1. Test dynamic and asymmetric distortion, cold weak speech and the shorter model’s long-path loss. Repeat component and waveform scoring with independent speakers, weak local speech from cold start and nonlinear paths. Reject persistent local losses above 3 dB.
 2. Improve path-change detection and rapid relearning without false rescues during double talk. Repeat the noisy and noiseless paired recovery tests and the room-switch trials.
 3. Coordinate C-chain fault recovery, verify updated storage, and repeat all tests through the exact proposed public entry. The ITU helper generally uses the default policy. The historical notch control retains its original limits on the MuTap reference. The bounded policy has a separate differential test.
 4. Verify full-scale calibration on the device. In the 16 kHz notebook stability sweep, fixed 6 dB headroom gives a 3.99 dB span. Unscaled peaks of 1.41 trigger resets and produce a 15.20 dB span, exceeding the 6 dB requirement. Verify target deadlines, independent recordings, listening results and a current WebRTC build before making a competitive claim.
