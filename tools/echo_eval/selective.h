@@ -282,7 +282,7 @@ namespace echo_eval {
             if (learned && confidence < .1f && e.mic < H * H * 2.e-6f)
                 resume = 24000;
             if (resume && reliable >= 1600 && leakage < .04f && anchored >= lock_time && lag == anchor
-                && inverted == (path < 0) && e.ratio < .35f && e.peak > .5f && e.related < .76f
+                && inverted == (path < 0) && e.ratio > .10f && e.ratio < .35f && e.peak > .5f && e.related < .76f
                 && e.error > H * H * 4.e-6f)
                 voice_hold = std::max<std::size_t>(voice_hold, 3200);
             if (before_return())
@@ -437,6 +437,10 @@ namespace echo_eval {
                     coefficients[j] += step * x[j];
                 ++short_path.age;
             }
+            // A weak, isolated lag estimate during double talk can warm
+            // the predictor, but needs confirmation before reaching the send.
+            if (!moving && confidence < .4f)
+                return 0;
             analyze(short_path.error.data(), short_path.residual);
             float sum = 0;
             for (auto y : short_path.residual)
