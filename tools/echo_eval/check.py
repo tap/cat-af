@@ -159,7 +159,7 @@ def check_selective(hop, mode):
     print(f"{mode}, {hop} frames passed the reflection, path change and double-talk checks.")
 
 
-def check_startup(hop, render, linear, noise, switch):
+def check_startup(hop, render, linear, noise, switch, seed):
     def reduction(target, residual):
         return 20 * np.log10(np.linalg.norm(target) / max(np.linalg.norm(residual), 1e-12))
 
@@ -180,18 +180,41 @@ def check_startup(hop, render, linear, noise, switch):
             y, stats = run(hop, z, response)
             assert stats[0] == int(restart) and stats[3] == 2 * int(restart), stats
             scores.append(reduction(target, y[start:start + len(target)]))
-        assert scores[1] > 15 and scores[1] >= scores[0] - .2, (hop, restart, scores)
+        assert scores[1] > 15 and scores[1] >= scores[0] - .2, (seed, hop, restart, scores)
 
-    # Include stationary mic noise before playback as well as a cold start.
+    if seed != 971:
+        return
+
+    def backgrounds(length, rms, prefix):
+        white = noise[:length] * (rms / .0004)
+        yield "white", white
+        if prefix:
+            for muted in (256, 2048):
+                gated = white.copy()
+                gated[:muted] = 0
+                yield f"muted {muted}", gated
+
+        # Keep the same draw. First differences have much lower power
+        # than the microphone in both of these room noise models.
+        smooth = np.convolve(white, [.25, .5, .25], "same")
+        pole = np.empty_like(white)
+        state = 0.
+        for i, v in enumerate(white):
+            state = .9 * state + v
+            pole[i] = state
+        for kind, shaped in (("smoothed", smooth), ("one-pole", pole)):
+            yield kind, shaped * (rms / np.sqrt(np.mean(shaped**2)))
+
     # Keep the same first-second attenuation requirement at every level.
     for rms in (.0015, .002, .0032):
         for prefix in (0, 4096):
             ref = np.r_[np.zeros(prefix), render[:20000]]
-            mic = np.r_[np.zeros(prefix), linear[:20000]] + noise[:len(ref)] * (rms / .0004)
-            y, stats = run(hop, np.column_stack((ref, mic)), "adaptive")
-            assert not stats[:4].any() and not stats[11], stats
-            startup = reduction(linear[:16000], y[prefix:prefix + 16000])
-            assert startup > 30, (hop, rms, prefix, startup)
+            echo = np.r_[np.zeros(prefix), linear[:20000]]
+            for kind, background in backgrounds(len(ref), rms, prefix):
+                y, stats = run(hop, np.column_stack((ref, echo + background)), "adaptive")
+                assert not stats[:4].any() and not stats[11], stats
+                startup = reduction(linear[:16000], y[prefix:prefix + 16000])
+                assert startup > 30, (hop, kind, rms, prefix, startup)
 
     # A quiet fricative can have about the same RMS as the noise control.
     # Concentrate it in a band and require a signed local component, while
@@ -243,8 +266,8 @@ def check_adaptive(hop, seed=971):
     moved = linear.copy()
     moved[switch:] = room(render)[switch:]
     noise = rng.normal(0, .0004, count)
-    if seed == 971:
-        check_startup(hop, render, linear, noise, switch)
+    if 971 <= seed <= 983:
+        check_startup(hop, render, linear, noise, switch, seed)
 
     for kind, echo in (("linear", linear), ("soft", soft), ("clip", clipped), ("moved", moved)):
         mic = echo + noise
@@ -272,6 +295,20 @@ def check_adaptive(hop, seed=971):
             assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, kind, q, gain)
             assert abs(leakage) < max_echo and snr > min_snr, (seed, hop, kind, q, leakage, snr)
 
+    # Leave the room unchanged. An independent local source with the same
+    # spectrum as the render can disturb the filter without moving the room.
+    # Check each 250 ms separately so that a late mute cannot average out.
+    for level in (.7, 1., 1.4):
+        local = np.zeros(count)
+        local[48000:] = voice[48000:] * np.std(linear) / np.std(voice) * level
+        y = send(linear + noise + local)
+        for start in range(48000, count, 4000):
+            q = slice(start, start + 4000)
+            sources = np.column_stack((local[q], linear[q]))
+            gain, leak = np.linalg.lstsq(sources, y[q], rcond=None)[0]
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, level, start, gain)
+            assert abs(leak) < .1, (seed, hop, level, start, leak)
+
     # Invalidate an active bank. No old room, transfer curve or speech hold
     # may survive coordinated recovery, even if the next stream is unrelated.
     z = np.column_stack([render, clipped + noise]).astype("<f4")
@@ -290,14 +327,20 @@ def check_dynamic(hop, seed=6732):
     n, change = 80000, 49152
     t = np.arange(n) / 16000
     # Changing loudspeaker level excites the detector's memory between hops.
-    ref = np.convolve(rng.uniform(-.32, .32, n), [.2, .6, .2], "same")
-    ref *= .62 + .36 * np.sin(2 * np.pi * (3 * t + .4 * t**2))
+    source = np.convolve(rng.uniform(-.32, .32, n), [.2, .6, .2], "same")
+    modulation = .62 + .36 * np.sin(2 * np.pi * (3 * t + .4 * t**2))
+    ref = source * modulation
     noise = rng.normal(0, .00033, n)
 
-    def room(x, delay, gain):
+    def room(delay, gain):
         h = rng.normal(size=1120) * np.exp(-np.arange(1120) / 215)
         h[0] = gain * np.linalg.norm(h)
-        return np.convolve(x, np.r_[np.zeros(delay), h])[:n] * .46 / np.linalg.norm(h)
+        taps = np.r_[np.zeros(delay), h]
+
+        def apply(x):
+            return np.convolve(x, taps)[:n] * .46 / np.linalg.norm(h)
+
+        return apply
 
     def send(d):
         y, stats = run(hop, np.column_stack((ref, d)), "adaptive")
@@ -314,19 +357,23 @@ def check_dynamic(hop, seed=6732):
         env += (.012 if v * v > env else .0013) * (v * v - env)
         shaped[i] = v / (1 + env / .0015)**.37
     compressed = shaped.copy()
-    dynamic = room(compressed, 197, .85)
-    fixed = room(ref, 117, .92)
-    other = room(ref, 489, -.58)
-    shifted = np.r_[fixed[:change], other[change:]]
+    dynamic = room(197, .85)(compressed)
+    fixed = room(117, .92)
+    other = room(489, -.58)
+
+    def shift(x):
+        return np.r_[fixed(x)[:change], other(x)[change:]]
+
+    shifted = shift(ref)
     voice = np.convolve(rng.normal(size=16000), np.hanning(17), "same")
     q = slice(change, change + len(voice))
     peak = 0.
     for i, v in enumerate(ref):
         peak = max(abs(v), .999 * peak)
         shaped[i] = v / max(1, peak / .10)**.68
-    limited = room(shaped, 231, .7)
+    limited = room(231, .7)(shaped)
     # Generate this room last so the existing fixtures keep their exact inputs.
-    moved = np.r_[dynamic[:change], room(compressed, 653, -.65)[change:]]
+    moved = np.r_[dynamic[:change], room(653, -.65)(compressed)[change:]]
 
     def check_overlap(scenario, echo, start):
         overlap = slice(start, start + len(voice))
@@ -355,6 +402,22 @@ def check_dynamic(hop, seed=6732):
             loss = ratio(echo[window], y[window])
             assert loss > 30, (seed, hop, scenario, window, loss)
         local = check_overlap(scenario, echo, change)
+
+    # The broadband recovery path can hide a false voice hold during
+    # ordinary displacement. Keep noise, room taps and modulation fixed.
+    if 6732 <= seed <= 6744:
+        for width in (9, 17):
+            filtered = np.convolve(source, np.hanning(width), "same")
+            filtered *= np.linalg.norm(source) / np.linalg.norm(filtered)
+            playback = filtered * modulation
+            echo = shift(playback)
+            samples = np.column_stack((playback, echo + noise))
+            scores = []
+            for mode in ("selective", "adaptive"):
+                y, stats = run(hop, samples, mode)
+                assert not stats[:4].any() and not stats[11], stats
+                scores.append(ratio(echo[q], y[q]))
+            assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, scores)
 
     # Leave time for the recovery mask to engage before a new talker
     # enters. Use the same gain, leakage and SNR bounds at both onsets.
@@ -424,7 +487,7 @@ if __name__ == "__main__":
             check_selective(size, response)
         # Keep the original inputs at offset zero. Every draw must pass
         # every bound, including both early and settled scoring windows.
-        for offset in range(13):
+        for offset in range(25):
             check_adaptive(size, 971 + offset)
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
