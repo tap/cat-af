@@ -386,6 +386,13 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/notebooks"
           "$RUNNER_TEMP/notebooks/bin/pip" install --quiet -r ../catenae/notebooks/requirements.txt
 
+      - name: Check offline echo suppression and double talk
+        env:
+          CXX: g++-13
+        run: |
+          BUILD="$PWD/build" sh tools/echo_eval/build.sh run "$RUNNER_TEMP/echo-eval"
+          "$RUNNER_TEMP/notebooks/bin/python" tools/echo_eval/check.py "$RUNNER_TEMP/echo-eval"
+
       # The figures are drawn in Inter, whose text's extents set every figure's layout
       # (catenae's notebooks/figures.py); pip does not carry it.
       - name: The figures' font
