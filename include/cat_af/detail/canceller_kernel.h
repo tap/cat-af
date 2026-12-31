@@ -118,6 +118,12 @@ namespace detail {
     template <typename T>
     void canceller_smooth_noise(T* noise, const catenae::complex<T>* error, std::size_t half, T beta) noexcept;
 
+    /// Limit the estimate and residual independently after subtraction.
+    /// @return whether the raw powers are finite and an over-range estimate
+    /// has at most four times the microphone energy.
+    template <typename T>
+    bool canceller_safe_bank(T* estimate, T* residual, std::size_t frames, std::size_t stride, T mic) noexcept;
+
     /// The receive tracker's floor, falling fast and rising slowly, moved by a hop's power.
     /// @return whether the hop is receive-active: its power above the floor times `ratio`.
     template <typename T>
@@ -214,6 +220,7 @@ namespace detail {
                                                       const catenae::complex<T>*, const catenae::complex<T>*,          \
                                                       const T*, const T*, std::size_t, bool) noexcept;                 \
     extern template void canceller_smooth_noise<T>(T*, const catenae::complex<T>*, std::size_t, T) noexcept;           \
+    extern template bool canceller_safe_bank<T>(T*, T*, std::size_t, std::size_t, T) noexcept;                         \
     extern template bool canceller_receive<T>(T&, T, T) noexcept;                                                      \
     extern template void canceller_smooth_power<T>(T&, T, T) noexcept;                                                 \
     extern template bool canceller_shadow_wins<T>(T, T, T, T) noexcept;                                                \

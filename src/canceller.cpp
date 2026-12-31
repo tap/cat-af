@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 
 #include "cat_af/detail/canceller_kernel.h"
@@ -480,6 +481,26 @@ namespace detail {
         }
     }
 
+    // A clipped echo can have a valid prediction above full scale. Compare
+    // power before limiting the two channels independently, after subtraction.
+    template <typename T>
+    CAT_AF_CANCELLER_SCALAR bool canceller_safe_bank(T* estimate, T* residual, std::size_t frames, std::size_t stride,
+                                                     T mic) noexcept {
+        const auto limit_output = [](T x) { return std::abs(x) > T(1) ? std::copysign(T(1), x) : x; };
+        T          power        = T(0);
+        T          error        = T(0);
+        bool       over         = false;
+        for (std::size_t i = 0; i < frames * stride; i += stride) {
+            const T x = estimate[i], d = residual[i];
+            power += x * x;
+            error += d * d;
+            over        = over || std::abs(x) > T(1);
+            estimate[i] = limit_output(x);
+            residual[i] = limit_output(d);
+        }
+        return power + error <= std::numeric_limits<T>::max() && (!over || power <= T(4) * mic);
+    }
+
     template <typename T>
     bool canceller_receive(T& floor, T power, T ratio) noexcept {
         const T a = power < floor ? T(0.7) : T(0.999);
@@ -677,6 +698,7 @@ namespace detail {
                                                const catenae::complex<T>*, const catenae::complex<T>*, const T*,       \
                                                const T*, std::size_t, bool) noexcept;                                  \
     template void canceller_smooth_noise<T>(T*, const catenae::complex<T>*, std::size_t, T) noexcept;                  \
+    template bool canceller_safe_bank<T>(T*, T*, std::size_t, std::size_t, T) noexcept;                                \
     template bool canceller_receive<T>(T&, T, T) noexcept;                                                             \
     template void canceller_smooth_power<T>(T&, T, T) noexcept;                                                        \
     template bool canceller_shadow_wins<T>(T, T, T, T) noexcept;                                                       \
