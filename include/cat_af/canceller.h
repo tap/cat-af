@@ -691,13 +691,13 @@ class canceller {
         return {st.ring.data(), st.head, st.held.data() + Refs + mic, k_in};
     }
 
-    /// The estimate by a filter of `Parts` partitions per reference over a pair's ring, and the
-    /// residual, into the workspace.
-    static void estimate(std::size_t parts, const pair& on, workspace& ws, const complex_type* w) noexcept {
+    /// Estimate a pair over its ring using `filter_parts` partitions per reference. Write the
+    /// residual into the workspace.
+    static void estimate(std::size_t filter_parts, const pair& on, workspace& ws, const complex_type* w) noexcept {
         complex_type* const f = ws.frame.data();
         std::fill(f, f + k_bins, complex_type{real(0), real(0)});
         for (std::size_t r = 0; r < Refs; ++r) {
-            for (std::size_t p = 0; p < parts; ++p) {
+            for (std::size_t p = 0; p < filter_parts; ++p) {
                 detail::canceller_mac(f, spectrum(on, r, p), w, Hop);
                 w += k_bins;
             }
@@ -753,32 +753,32 @@ class canceller {
     static void coupled_update(const pair& on, workspace& ws, complex_type* w, real* variance, const real* noise,
                                real a2, const real* discount, const canceller_numbers<real>& n,
                                complex_type* covariance) noexcept {
-        constexpr std::size_t parts = Partitions;
+        constexpr std::size_t filter_parts = Partitions;
         static_assert(Refs == 2, "the coupled update is of two references");
         const complex_type* const e   = ws.error.data();
         real* const               den = ws.denominator.data();
-        for (std::size_t p = 0; p < parts; ++p) {
+        for (std::size_t p = 0; p < filter_parts; ++p) {
             detail::canceller_coupled_predict(covariance + p * k_bins, den, spectrum(on, 0, p), spectrum(on, 1, p), Hop,
                                               a2);
         }
         detail::canceller_hold_floor(den, noise, e, Hop, n);
-        for (std::size_t p = 0; p < parts; ++p) {
-            detail::canceller_coupled_correct(w + p * k_bins, w + (parts + p) * k_bins, variance + p * k_bins,
-                                              variance + (parts + p) * k_bins, covariance + p * k_bins, den,
+        for (std::size_t p = 0; p < filter_parts; ++p) {
+            detail::canceller_coupled_correct(w + p * k_bins, w + (filter_parts + p) * k_bins, variance + p * k_bins,
+                                              variance + (filter_parts + p) * k_bins, covariance + p * k_bins, den,
                                               spectrum(on, 0, p), spectrum(on, 1, p), e, discount,
                                               discount != nullptr ? discount + k_bins : nullptr, Hop,
                                               Policy != kalman_policy::mutap_reference && !k_whitened && !k_guarded);
         }
         if (n.constrained) { // each partition's own, so after every correction as between them
-            for (std::size_t c = 0; c < Refs * parts; ++c) {
+            for (std::size_t c = 0; c < Refs * filter_parts; ++c) {
                 constrain(ws, w + c * k_bins);
             }
         }
     }
 
-    /// One Kalman filter of `Parts` partitions per reference over a pair: the estimate, the
-    /// residual, and, where it adapts, its update, its gain discounted where `discount` is given;
-    /// `Coupled`, the update of two references coupled by each partition's `covariance`.
+    /// One Kalman filter with `count` partitions per reference. Compute the estimate,
+    /// residual and adaptive update. Apply `discount` to the gain when supplied.
+    /// The `Coupled` update uses both references and each partition's `covariance`.
     /// @return the error spectrum's DC, or the residual's power where it does not adapt, for the
     /// non-finite test.
     template <bool Coupled = false>
@@ -786,8 +786,8 @@ class canceller {
                            real* noise, real transition, bool adapting, const real* discount,
                            const canceller_numbers<real>& n, complex_type* covariance = nullptr,
                            std::uint32_t* projected = nullptr) noexcept {
-        const auto parts = Coupled ? Partitions : count;
-        estimate(parts, on, ws, w);
+        const auto filter_parts = Coupled ? Partitions : count;
+        estimate(filter_parts, on, ws, w);
         if (!adapting) {
             return detail::canceller_energy(ws.residual.data(), Hop);
         }
@@ -797,9 +797,9 @@ class canceller {
         const real                q  = real(1) - a2;
         detail::canceller_floor(ws.denominator.data(), noise, e, Hop, n);
         for (std::size_t r = 0; r < Refs; ++r) {
-            for (std::size_t p = 0; p < parts; ++p) {
-                detail::canceller_predict(variance + (r * parts + p) * k_bins, ws.denominator.data(),
-                                          spectrum(on, r, p), w + (r * parts + p) * k_bins, Hop, a2, q);
+            for (std::size_t p = 0; p < filter_parts; ++p) {
+                detail::canceller_predict(variance + (r * filter_parts + p) * k_bins, ws.denominator.data(),
+                                          spectrum(on, r, p), w + (r * filter_parts + p) * k_bins, Hop, a2, q);
             }
         }
         if constexpr (Coupled) {
@@ -809,9 +809,9 @@ class canceller {
         }
         real norm = real(0);
         for (std::size_t r = 0; r < Refs; ++r) {
-            for (std::size_t p = 0; p < parts; ++p) {
-                complex_type* const wp = w + (r * parts + p) * k_bins;
-                detail::canceller_correct(wp, variance + (r * parts + p) * k_bins, ws.denominator.data(),
+            for (std::size_t p = 0; p < filter_parts; ++p) {
+                complex_type* const wp = w + (r * filter_parts + p) * k_bins;
+                detail::canceller_correct(wp, variance + (r * filter_parts + p) * k_bins, ws.denominator.data(),
                                           spectrum(on, r, p), e, discount != nullptr ? discount + r * k_bins : nullptr,
                                           Hop, Policy != kalman_policy::mutap_reference && !k_whitened && !k_guarded);
                 if (k_normalized || n.constrained) {
@@ -825,7 +825,7 @@ class canceller {
             if (projected != nullptr && norm > real(8)) {
                 ++*projected;
                 const real scale = real(8) / norm;
-                for (std::size_t i = 0; i < parts * k_bins; ++i) {
+                for (std::size_t i = 0; i < filter_parts * k_bins; ++i) {
                     w[i].re *= scale;
                     w[i].im *= scale;
                 }
