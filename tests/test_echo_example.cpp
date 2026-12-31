@@ -9,6 +9,7 @@
 // float ulp of from_spec()'s and a count or a switch exactly.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -93,18 +94,39 @@ namespace {
         expect_table(list(example::suppressor_16k.numbers()), list(s16->numbers()), "suppressor_16k");
     }
 
-    // Echo removed in a one-second window of the raw stage's aligned output.
-    double reduction(const std::vector<float>& in, const std::vector<float>& out, std::size_t second) {
-        double mic      = 0.0;
-        double residual = 0.0;
-        for (std::size_t i = second * 16000; i < (second + 1) * 16000; ++i) {
-            const double d = static_cast<double>(in[2 * i + 1]);
-            const double e = static_cast<double>(out[3 * i + 1]);
-            mic += d * d;
-            residual += e * e;
+    // Keep only one input hop and the path history on embedded targets.
+    struct long_path {
+        std::vector<float>   taps    = cat_af_test::cancellers::noise<float>(300, 401);
+        std::vector<float>   history = std::vector<float>(taps.size() + 256);
+        catenae_test::signal source{89};
+        float                gain{}, peak{};
+
+        long_path() {
+            float energy = 0.0f;
+            for (float x : taps) {
+                energy += x * x;
+            }
+            gain = 1.0f / std::sqrt(energy);
         }
-        return 10.0 * std::log10(mic / residual);
-    }
+
+        void render(std::vector<float>& in, std::size_t at, bool clipped) {
+            for (std::size_t i = 0; i < 256; ++i) {
+                const auto  second = (at + i) / 16000;
+                const float level  = second < 3 ? 0.015f : (second == 6 ? 0.7f : 0.15f);
+                const auto  end    = taps.size() + i;
+                history[end] = in[2 * i] = level * source.next<float>();
+                float echo               = 0.0f;
+                for (std::size_t k = 0; k < taps.size(); ++k) {
+                    echo += taps[k] * history[end - k];
+                }
+                const float noise = source.next<float>();
+                const float d     = gain * echo + (second < 3 ? 0.0f : 0.00054772f * noise);
+                peak              = std::max(peak, std::abs(d));
+                in[2 * i + 1]     = clipped ? std::clamp(d, -1.0f, 1.0f) : d;
+            }
+            std::copy(history.begin() + 256, history.end(), history.begin());
+        }
+    };
 
     // @relation(CAF-CANCELLER-068, scope=function)
     TEST(echo_example, QuietLongPathAndLoudEchoKeepTheModel) {
@@ -112,43 +134,40 @@ namespace {
         using stage_t = example::echo_canceller_16k;
         const stage_t       c{example::canceller_16k};
         cn::memory<stage_t> m(c);
-        const auto          taps   = cn::noise<float>(300, 401);
-        float               energy = 0.0f;
-        for (float x : taps) {
-            energy += x * x;
-        }
-        const float gain = 1.0f / std::sqrt(energy);
         for (bool clipped : {false, true}) {
             c.reset(*m.state);
             const std::vector<float> silence(2 * 2048, 0.0f);
             cn::run_in(c, m, silence, 256);
             EXPECT_EQ(m.state->guard.excited, 0u);
-            auto  in   = cn::noise<float>(2 * 16000 * 8, 89);
-            float peak = 0.0f;
-            for (std::size_t i = 0; i < in.size() / 2; ++i) {
-                const auto  second = i / 16000;
-                const float level  = second < 3 ? 0.015f : (second == 6 ? 0.7f : 0.15f);
-                in[2 * i] *= level;
-                float echo = 0.0f;
-                for (std::size_t k = 0; k < std::min(taps.size(), i + 1); ++k) {
-                    echo += taps[k] * in[2 * (i - k)];
+            long_path             path;
+            std::vector<float>    in(512);
+            std::array<double, 8> mic{}, residual{};
+            std::uint32_t         projections = 0;
+            for (std::size_t at = 0; at < 8 * 16000; at += 256) {
+                path.render(in, at, clipped);
+                const auto out = cn::run_in(c, m, in, 256);
+                ASSERT_EQ(out.size(), 768u);
+                if (at + 256 == 1024) {
+                    EXPECT_EQ(m.state->guard.excited, 1024u);
+                    projections = m.state->guard.projections;
                 }
-                const float d = gain * echo + (second < 3 ? 0.0f : 0.00054772f * in[2 * i + 1]);
-                peak          = std::max(peak, std::abs(d));
-                in[2 * i + 1] = clipped ? std::clamp(d, -1.0f, 1.0f) : d;
+                for (std::size_t i = 0; i < 256; ++i) {
+                    const auto   second = (at + i) / 16000;
+                    const double d      = static_cast<double>(in[2 * i + 1]);
+                    const double e      = static_cast<double>(out[3 * i + 1]);
+                    mic[second] += d * d;
+                    residual[second] += e * e;
+                }
             }
-            ASSERT_GT(peak, 1.0f);
-            const auto quiet = cn::run_in(c, m, std::vector<float>(in.begin(), in.begin() + 2048), 256);
-            EXPECT_EQ(m.state->guard.excited, 1024u);
-            const auto projections = m.state->guard.projections;
-            auto       out         = cn::run_in(c, m, std::vector<float>(in.begin() + 2048, in.end()), 256);
-            out.insert(out.begin(), quiet.begin(), quiet.end());
-            ASSERT_EQ(out.size(), 3u * 16000u * 8u);
+            ASSERT_GT(path.peak, 1.0f);
             EXPECT_EQ(m.state->guard.rejected, 0u);
             EXPECT_EQ(m.state->guard.projections, projections);
-            EXPECT_GT(reduction(in, out, 2), 60.0);
-            EXPECT_GT(reduction(in, out, 6), clipped ? 25.0 : 50.0);
-            EXPECT_GT(reduction(in, out, 7), clipped ? 28.0 : 45.0);
+            const auto reduction = [&](std::size_t second) {
+                return 10.0 * std::log10(mic[second] / residual[second]);
+            };
+            EXPECT_GT(reduction(2), 60.0);
+            EXPECT_GT(reduction(6), clipped ? 25.0 : 50.0);
+            EXPECT_GT(reduction(7), clipped ? 28.0 : 45.0);
         }
     }
 
