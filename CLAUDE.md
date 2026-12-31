@@ -4,13 +4,14 @@ Guidance for Claude Code when working in this repository.
 
 ## What this is
 
-**cat-af**: adaptive cancellation for audio, written on [catenae](https://github.com/tap/catenae),
-in namespace `cat_af::`. `PLAN.md` is the specification: its section 1 is decided, its section 3
-lists the rules of catenae's it adopts by name. The cancellers were written in catenae on the
-branch `AEC` (the milestone CX, from MuTap's echo and feedback cancellers at `c6ce7a7`) and moved
-here once, from `AEC` at `4a3c42d` (catenae's D71); their design is `docs/design/cancellers.md` and
-the joint update's `docs/design/joint_update.md`, the record as it was written in catenae, whose
-sections say `catenae/canceller.h` where the header then was.
+**cat-af**: adaptive cancellation for audio, a companion library built on
+[catenae](https://github.com/tap/catenae), in namespace `cat_af::`. `PLAN.md` is the
+specification: its section 1 is decided, its section 3 lists the rules of catenae's it adopts by
+name. The cancellers were written in catenae on the branch `AEC` (the milestone CX, from MuTap's
+echo and feedback cancellers at `c6ce7a7`) and moved here once, from `AEC` at `4a3c42d`
+(catenae's D71); their design is `docs/design/cancellers.md` and the joint update's
+`docs/design/joint_update.md`, the record as it was written in catenae, whose sections say
+`catenae/canceller.h` where the header then was.
 
 **AF1, the seed, is written**: the canceller with its three cores (`kalman`, `coupled_kalman`,
 `nlms`), its prewhitening and its howl guard; the residual suppressor; `feedback_loop`; the howl
