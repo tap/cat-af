@@ -325,6 +325,7 @@ class canceller {
     static constexpr bool           has_exact_latency = false;                             ///< a path of any phase
     static constexpr catenae::ratio exact_latency{0, 1};                                   ///< none stated
 
+    /// Acquisition progress and lifetime event counts for normalized mono echo processing.
     struct normalization {
         std::uint32_t projections; ///< L1 reductions across the main and shadow banks
         std::uint32_t excited;     ///< render samples in sufficiently excited acquisition hops
@@ -416,8 +417,9 @@ class canceller {
         std::fill(st.pitch_at.begin(), st.pitch_at.end(), 0u);
         std::fill(st.narrowband.begin(), st.narrowband.end(), 0u);
         std::fill(st.counters.begin(), st.counters.end(), detail::canceller_counters<real>{});
-        if constexpr (k_normalized)
+        if constexpr (k_normalized) {
             st.guard = {};
+        }
         st.floor      = real(0);
         st.prior_sum  = real(0);
         st.hops       = 0;
@@ -927,8 +929,9 @@ class canceller {
             if (power > real(Hop) * real(1e-4) && st.guard.excited < 1024) {
                 st.guard.excited += static_cast<std::uint32_t>(Hop);
             }
-            if (!safe_predictions(ws, to))
+            if (!safe_predictions(ws, to)) {
                 reject(st, to);
+            }
         }
         ++st.hops;
     }
@@ -1037,10 +1040,12 @@ class canceller {
     bool safe_predictions(const workspace& ws, const value_type* to) const noexcept {
         const bool shadow = ShadowPartitions > 0 && m_design.numbers().rescue_drop_ratio > real(0);
         for (std::size_t i = 0; i < Hop; ++i) {
-            if (!in_range(to[3 * i + 1]) || !in_range(to[3 * i + 2]))
+            if (!in_range(to[3 * i + 1]) || !in_range(to[3 * i + 2])) {
                 return false;
-            if (shadow && (!in_range(ws.estimate[i]) || !in_range(ws.residual[i])))
+            }
+            if (shadow && (!in_range(ws.estimate[i]) || !in_range(ws.residual[i]))) {
                 return false;
+            }
         }
         return true;
     }
@@ -1081,10 +1086,12 @@ class canceller {
     }
 
     static std::uint32_t* projection_count(state& st) noexcept {
-        if constexpr (k_normalized)
+        if constexpr (k_normalized) {
             return st.guard.excited < 1024 ? &st.guard.projections : nullptr;
-        else
+        }
+        else {
             return nullptr;
+        }
     }
 
     /// One microphone's hop: its filter, its outputs, and the Kalman core's shadow, latch and
@@ -1252,8 +1259,9 @@ class canceller {
         detail::canceller_counters<real>& c          = st.counters[m];
         const bool                        shadowed   = ShadowPartitions > 0 && n.rescue_drop_ratio > real(0);
         real                              main_power = real(0);
-        if (shadowed || k_normalized)
+        if (shadowed || k_normalized) {
             main_power = detail::canceller_energy(ws.residual.data(), Hop);
+        }
         if (shadowed) {
             shadow_hop(st, ws, m, frozen);
         }
@@ -1273,12 +1281,14 @@ class canceller {
                 else if (excited) {
                     c.converge_count = 0;
                 }
-                else if (c.converge_count > 0)
+                else if (c.converge_count > 0) {
                     --c.converge_count;
+                }
             }
         }
-        else
+        else {
             latch(c);
+        }
         drop_rescue(st, m, active);
         if (shadowed) {
             shadow_rescue(st, ws, m, main_power, active);
