@@ -5,12 +5,12 @@
 
 #include "protected_echo.h"
 
-template <std::size_t H>
+template <std::size_t H, bool Selective = false>
 int run(echo_eval::protection how, echo_eval::onset mode, bool drain) {
-    static echo_eval::processor<H> p(how, mode);
-    std::array<float, 2 * H>       in{};
-    std::array<float, H>           out{};
-    std::size_t                    tail = 0;
+    static echo_eval::processor<H, Selective> p(how, mode);
+    std::array<float, 2 * H>                  in{};
+    std::array<float, H>                      out{};
+    std::size_t                               tail = 0;
     for (;;) {
         const auto bytes = std::fread(in.data(), 1, sizeof(float) * 2 * H, stdin);
         if (bytes % (2 * sizeof(float)) != 0)
@@ -60,6 +60,13 @@ int main(int argc, char** argv) {
     }
     auto mode = echo_eval::onset::protect;
     if (argc == 4) {
+        if (!std::strcmp(argv[3], "selective")) {
+            if (!std::strcmp(argv[1], "128"))
+                return run<128, true>(p, mode, drain);
+            if (!std::strcmp(argv[1], "256"))
+                return run<256, true>(p, mode, drain);
+            return 2;
+        }
         if (!std::strcmp(argv[3], "release"))
             mode = echo_eval::onset::release;
         else if (!std::strcmp(argv[3], "original"))

@@ -11,9 +11,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "cat_af/canceller.h"
 #include "cat_af/residual_suppressor.h"
+#include "selective.h"
 
 namespace echo_eval {
 
@@ -29,24 +31,30 @@ namespace echo_eval {
 
     // A fault discards the entire hop. Never feed a rejected prediction into the
     // suppressor. A delayed dry hop covers the suppressor's priming interval too.
-    template <std::size_t H>
+    template <std::size_t H, bool Selective = false>
     class processor {
         static_assert(H == 128 || H == 256);
-        using C     = cat_af::canceller<float, 1, 1, H, H == 128 ? 16 : 4, cat_af::kalman, cat_af::no_prewhitening,
-                                        cat_af::no_guard, 2, cat_af::kalman_policy::normalized>;
-        using S     = cat_af::residual_suppressor<float, 1, 1, H, 8>;
+        // Give late partitions more initial uncertainty in the longer 256-hop model.
+        static constexpr std::size_t parts = H == 128 ? 16 : (Selective ? 12 : 4);
+        using C = cat_af::canceller<float, 1, 1, H, parts, cat_af::kalman, cat_af::no_prewhitening, cat_af::no_guard, 2,
+                                    cat_af::kalman_policy::normalized>;
+        using S = cat_af::residual_suppressor<float, 1, 1, H, 8>;
         using block = std::array<float, H>;
-        const C                  filter     = *C::from_spec(C::spec_type::echo(16000));
-        const S                  suppressor = *S::from_spec(S::spec_type::echo(16000, H));
-        typename C::state        cs{};
-        typename C::workspace    cw{};
-        typename S::state        ss{};
-        typename S::workspace    sw{};
-        std::array<float, 3 * H> stages{};
-        block                    dry{};
-        bool                     prime{}, seen_render{};
-        const protection         policy;
-        const onset              response;
+        struct unused {};
+        static constexpr auto spec =
+            C::spec_type::echo(16000).with_uncertainty_decay(Selective && H == 256 ? .72f : .5f);
+        const C                                                  filter = *C::from_spec(spec);
+        std::conditional_t<Selective, selective_send<H>, unused> selector{};
+        const S               suppressor = *S::from_spec(S::spec_type::echo(16000, H));
+        typename C::state     cs{};
+        typename C::workspace cw{};
+        std::conditional_t<Selective, unused, typename S::state>     ss{};
+        std::conditional_t<Selective, unused, typename S::workspace> sw{};
+        std::array<float, 3 * H>                                     stages{};
+        block                                                        dry{};
+        bool                                                         prime{}, seen_render{};
+        const protection                                             policy;
+        const onset                                                  response;
         // Cover the linear model. Search every delay on a subset of
         // microphone samples, then verify the best lag at full rate.
         static constexpr std::size_t   history = H == 128 ? 2048 : 1024;
@@ -61,7 +69,10 @@ namespace echo_eval {
 
         void restart() noexcept {
             filter.reset(cs);
-            suppressor.reset(ss);
+            if constexpr (Selective)
+                selector.reset();
+            else
+                suppressor.reset(ss);
             render.fill(0);
             local_hold    = 0;
             active_frames = 0;
@@ -100,9 +111,20 @@ namespace echo_eval {
             return std::all_of(v.begin(), v.end(), [](float a) { return std::isfinite(a) && a >= 0; });
         }
 
+        const C& predictor() const noexcept {
+            if constexpr (Selective) {
+                // Change only the noise floor used for adaptation. Both designs
+                // share the same state and partition prior across transitions.
+                static const C guarded = *C::from_spec(spec.with_transient_floor(4.f));
+                if (selector.trained())
+                    return guarded;
+            }
+            return filter;
+        }
+
         bool predict(const std::array<float, H * 2>& in) noexcept {
             const auto before = cs.guard.projections;
-            if (filter.run(cs, cw, in, stages) != H)
+            if (predictor().run(cs, cw, in, stages) != H)
                 return false;
             stats.tap_projections += cs.guard.projections - before;
             if (cs.guard.rejected != 0 || cs.counters[0].non_finite || !powers(cs.variance)
@@ -246,13 +268,19 @@ namespace echo_eval {
             previous_release = pending_release;
         }
 
-        bool send(block& out, bool rendered) noexcept {
-            // Silence can produce a ratio close to one in the suppressor.
-            // Do not let that counter arm the receive guard independently.
-            if (!cs.counters[0].latched)
-                ss.counters[0].converge_count = 0;
-            if (suppressor.run(ss, sw, stages, out) != H || ss.counters[0].non_finite || !powers(ss.floor_power))
-                return false;
+        bool send(const std::array<float, 2 * H>& in, block& out, bool rendered) noexcept {
+            if constexpr (Selective) {
+                if (selector.process(in, stages, out) && rendered)
+                    ++stats.local_hops;
+            }
+            else {
+                // Silence can produce a ratio close to one in the suppressor.
+                // Do not let that counter arm the receive guard independently.
+                if (!cs.counters[0].latched)
+                    ss.counters[0].converge_count = 0;
+                if (suppressor.run(ss, sw, stages, out) != H || ss.counters[0].non_finite || !powers(ss.floor_power))
+                    return false;
+            }
             // Until the first render there is no acoustic echo. Avoid a transform
             // round trip of full-scale dry samples while keeping both stages warm.
             if (!rendered)
@@ -266,8 +294,10 @@ namespace echo_eval {
             }
             if (!ok)
                 return false;
-            if (rendered && response != onset::original)
-                protect(out, pending_mix);
+            if constexpr (!Selective) {
+                if (rendered && response != onset::original)
+                    protect(out, pending_mix);
+            }
             return std::all_of(out.begin(), out.end(), valid);
         }
 
@@ -297,11 +327,12 @@ namespace echo_eval {
                 ++stats.invalid_input;
             else if (!predict(in))
                 ++stats.model_faults;
-            else if (!send(out, rendered))
+            else if (!send(in, out, rendered))
                 ++stats.send_faults;
             else {
-                pending_mix = local_confidence(in);
-                fault       = false;
+                if constexpr (!Selective)
+                    pending_mix = local_confidence(in);
+                fault = false;
             }
             if (fault || prime) {
                 out = dry;
