@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <type_traits>
 
 #include "catenae/fft.h"
 
@@ -44,13 +45,25 @@ namespace echo_eval {
         float       estimate_power{}, error_power{}, estimate_error{}, leakage{1};
         std::size_t recovery{}, reliable{}, near_hold{}, echo_hold{};
         bool        learned{};
-        std::size_t since_render{}, voice_hold{}, model_mix{};
+        std::size_t since_render{}, voice_hold{}, model_mix{}, resume{};
 
         std::size_t                                               anchor{}, moving{}, change_voice{}, low_hold{};
         std::size_t                                               anchored{}, pending{}, support{};
         bool                                                      inverted{};
         std::array<catenae::complex<float>, Adaptive ? H + 1 : 0> echo_cross{};
         std::array<float, Adaptive ? H + 1 : 0>                   history_power{};
+
+        // A temporary 40 ms path can follow the first reflections while
+        // the longer room models compete. It cannot replace a room model.
+        struct early_path {
+            static constexpr std::size_t taps = 640;
+            std::array<float, taps>      impulse{};
+            frame                        error{};
+            spectrum                     residual{};
+            std::size_t                  delay{}, age{}, hold{};
+        };
+        struct unused {};
+        std::conditional_t<Adaptive, early_path, unused> short_path{};
 
         // A nearly exact scalar path can be subtracted without masking a
         // weak voice. Queue one hop to match the overlap-add delay.
@@ -259,9 +272,19 @@ namespace echo_eval {
             // Once enough successful predictions are available, defer to
             // the established double-talk detector in local_confidence.
             if (reliable > 5400) {
-                voice_hold = 0;
+                resume = voice_hold = 0;
                 return false;
             }
+            // A pause in a partially learned room can leave a quiet local
+            // onset below the mixture's excess threshold. Require the same
+            // signed reflection and a small but spectrally distinct error.
+            resume = tick(resume);
+            if (learned && confidence < .1f && e.mic < H * H * 2.e-6f)
+                resume = 24000;
+            if (resume && reliable >= 1600 && leakage < .04f && anchored >= lock_time && lag == anchor
+                && inverted == (path < 0) && e.ratio < .35f && e.peak > .5f && e.related < .76f
+                && e.error > H * H * 4.e-6f)
+                voice_hold = std::max<std::size_t>(voice_hold, 3200);
             if (before_return())
                 voice_hold = 16000;
             // A new local sound can also arrive after echo begins. Require
@@ -302,6 +325,7 @@ namespace echo_eval {
             support = lag == pending ? support + H : H;
             pending = lag;
             if (support >= 512) {
+                resume = 0;
                 moving = 24000;
                 echo_cross.fill({});
                 history_power.fill(0);
@@ -319,8 +343,15 @@ namespace echo_eval {
             if ((moving || (anchored >= lock_time && detached)) && e.ratio > .32f && e.mic > H * H * 1.e-5f
                 && e.low_render < .38f && e.similarity > .72f && e.low > .46f && e.low > e.low_render + .15f)
                 low_hold = 2400;
+            // A provisional displacement can start the short predictor.
+            // Keep the room detector's spectral excess veto here too. A
+            // new voice can briefly move the correlation peak on its own.
+            const bool displaced = anchored >= lock_time && detached && confidence > .4f
+                                   && std::max(lag, anchor) - std::min(lag, anchor) >= 32 && e.ratio > .5f
+                                   && e.similarity > .61f && e.excess <= .12f && e.mic > H * H * 2.e-6f;
             track_change(e);
-            change_voice = tick(change_voice);
+            short_path.hold = displaced || support ? 3200 : tick(short_path.hold);
+            change_voice    = tick(change_voice);
             if ((moving || support) && e.mic > H * H * 4.e-6f && e.ratio > .10f
                 && (e.excess > (H == 128 ? .012f : .035f) || e.similarity < .78f))
                 change_voice = 4000;
@@ -350,7 +381,7 @@ namespace echo_eval {
         float recovery_gain(const evidence& e, std::size_t k, float gain, float local, float candidate,
                             float floor) const noexcept {
             if (moving && e.ratio > .12f) {
-                const float likely = unit(1.5f * candidate / (candidate + .14f * envelope[k] + H * 4.e-7f));
+                const float likely = unit(1.65f * candidate / (candidate + .025f * envelope[k] + H * 4.e-7f));
                 gain               = std::max(floor, (change_voice ? 1.f : local * .55f) * std::sqrt(likely));
             }
             else if (moving && change_voice && e.peak > .25f)
@@ -360,6 +391,62 @@ namespace echo_eval {
             return gain;
         }
 
+        // Predict the complete hop with frozen coefficients. Updating first
+        // would let the filter fit the very speech we want to preserve.
+        float early_weight(const evidence& e) noexcept {
+            if (!moving && !short_path.hold) {
+                short_path.age = 0;
+                return 0;
+            }
+            constexpr auto taps = early_path::taps;
+            // The first peak can be a secondary reflection. Allow correction
+            // during acquisition, then keep the learned impulse through speech.
+            if (short_path.age < 4800 && lag != short_path.delay && confidence > .44f)
+                short_path.age = 0;
+            if (!short_path.age) {
+                short_path.delay = lag;
+                short_path.impulse.fill(0);
+                short_path.impulse[taps - 1] = path;
+            }
+            else
+                std::copy(short_path.error.begin() + H, short_path.error.end(), short_path.error.begin());
+
+            // Truncate the late taps at the edge of the render history.
+            const auto length       = std::min(taps, history + 1 - short_path.delay);
+            const auto offset       = history + 2 - short_path.delay - length;
+            const auto first        = short_path.age ? H : 0;
+            auto*      coefficients = short_path.impulse.data() + taps - length;
+            for (std::size_t i = first; i < N; ++i) {
+                const auto* x          = render.data() + offset + i;
+                float       prediction = 0;
+                for (std::size_t j = 0; j < length; ++j)
+                    prediction += coefficients[j] * x[j];
+                short_path.error[i] = mic[i] - prediction;
+            }
+            // Regularized normalized LMS on pre-emphasized inputs. Skip the
+            // first sample on restart because its predecessor is unavailable.
+            for (std::size_t i = std::max<std::size_t>(first, 1); i < N; ++i) {
+                const auto* x    = whitened.data() + offset + i;
+                float       norm = .004f, delta = mic[i] - .95f * mic[i - 1];
+                for (std::size_t j = 0; j < length; ++j) {
+                    norm += x[j] * x[j];
+                    delta -= coefficients[j] * x[j];
+                }
+                const float step = (short_path.age < 2000 ? .55f : .24f) * delta / norm;
+                for (std::size_t j = 0; j < length; ++j)
+                    coefficients[j] += step * x[j];
+                ++short_path.age;
+            }
+            analyze(short_path.error.data(), short_path.residual);
+            float sum = 0;
+            for (auto y : short_path.residual)
+                sum += power(y);
+            // Fade in only when this prediction beats both the microphone
+            // and the long filter on the same overlap-add frame.
+            const float best = std::min(e.mic, e.error);
+            return unit(4.f * (best - sum) / (best + 1.e-6f));
+        }
+
         bool suppress() noexcept {
             const auto e = measure();
             if (confidence > .45f || (confidence > .30f && e.similarity > .77f))
@@ -367,8 +454,11 @@ namespace echo_eval {
             else
                 echo_hold = tick(echo_hold);
             update_model(e);
-            if constexpr (Adaptive)
+            float weight = 0;
+            if constexpr (Adaptive) {
                 follow_room(e);
+                weight = early_weight(e);
+            }
             float echo = echo_hold ? 1.f : unit((confidence - .33f) * 6.f);
             if (!learned && e.similarity < .88f)
                 echo *= unit((confidence - .35f) * 7.f);
@@ -396,6 +486,10 @@ namespace echo_eval {
                 float       re    = use_model * r.re + (1.f - use_model) * (d.re - blend * direct_gain * x.re);
                 float       im    = use_model * r.im + (1.f - use_model) * (d.im - blend * direct_gain * x.im);
                 if constexpr (Adaptive) {
+                    if (weight > 0) {
+                        re += weight * (short_path.residual[k].re - re);
+                        im += weight * (short_path.residual[k].im - im);
+                    }
                     if (moving)
                         subtract_echo(k, re, im);
                 }
@@ -490,8 +584,8 @@ namespace echo_eval {
         // A replacement has already beaten the old model. Keep the
         // overlap-add and render histories intact while its tail adapts.
         void relearn() noexcept {
-            reliable = near_hold = 0;
-            leakage              = 1;
+            resume = reliable = near_hold = 0;
+            leakage                       = 1;
             estimate_power = error_power = estimate_error = 0;
             recovery                                      = 3200;
         }
@@ -509,7 +603,9 @@ namespace echo_eval {
             inverted = false;
             anchored = pending = support = 0;
             anchor = moving = change_voice = low_hold = 0;
-            model_mix = since_render = voice_hold = 0;
+            if constexpr (Adaptive)
+                short_path.age = short_path.hold = 0;
+            model_mix = since_render = voice_hold = resume = 0;
             stable = fixed_lag = remaining = 0;
             queued = learned = false;
             fixed_gain       = 0;

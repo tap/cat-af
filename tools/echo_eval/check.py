@@ -256,7 +256,8 @@ def check_dynamic(hop):
     for i, v in enumerate(ref):
         env += (.012 if v * v > env else .0013) * (v * v - env)
         shaped[i] = v / (1 + env / .0015)**.37
-    dynamic = room(shaped, 197, .85)
+    compressed = shaped.copy()
+    dynamic = room(compressed, 197, .85)
     fixed = room(ref, 117, .92)
     other = room(ref, 489, -.58)
     shifted = np.r_[fixed[:change], other[change:]]
@@ -268,7 +269,9 @@ def check_dynamic(hop):
         peak = max(abs(v), .999 * peak)
         shaped[i] = v / max(1, peak / .10)**.68
     limited = room(shaped, 231, .7)
-    for scenario, echo in [("dynamic", dynamic), ("peak", limited), ("shift", shifted)]:
+    # Generate this room last so the existing fixtures keep their exact inputs.
+    moved = np.r_[dynamic[:change], room(compressed, 653, -.65)[change:]]
+    for scenario, echo in [("dynamic", dynamic), ("peak", limited), ("shift", shifted), ("both", moved)]:
         y = send(echo + noise)
         for window in (q, slice(-16000, None)):
             loss = ratio(echo[window], y[window])
@@ -284,6 +287,9 @@ def check_dynamic(hop):
             assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, scenario, window, gain)
             if scenario in ("dynamic", "peak"):
                 assert abs(leak) < .1 and snr > 10, (hop, window, leak, snr)
+            elif scenario == "both":
+                max_leak, min_snr = (.20, 0) if window.stop == change + 1600 else (.09, 4)
+                assert abs(leak) < max_leak and snr > min_snr, (hop, scenario, window, leak, snr)
             else:
                 assert abs(leak) < .3 and snr > -2, (hop, window, leak, snr)
 
@@ -294,7 +300,50 @@ def check_dynamic(hop):
     assert stats[0] == 1 and stats[3] == 2, stats
     clean, _ = run(hop, z[change + hop:], "adaptive")
     np.testing.assert_array_equal(y[change + hop:], clean)
+
+    # Interrupt recovery with a bad render. Neither the temporary path nor
+    # its overlapping residual may survive the coordinated reset.
+    fault = change + 2048
+    z = np.column_stack((ref, moved + noise + local)).astype("<f4")
+    z[fault, 0] = np.nan
+    y, stats = run(hop, z, "adaptive")
+    assert stats[0] == 1 and stats[3] == 2, stats
+    clean, _ = run(hop, z[fault + hop:], "adaptive")
+    np.testing.assert_array_equal(y[fault + hop:], clean)
     print(f"adaptive, {hop} frames passed compression and simultaneous room and voice changes.")
+
+
+def check_diffuse(hop):
+    """Interrupt learning in a long room, then add a quiet voice as playback resumes."""
+    rng = np.random.default_rng(451)
+    n = 51200
+    ref = np.convolve(rng.normal(size=n), np.hanning(5), "same")
+    ref *= .055 / np.std(ref)
+    ref[8192:16384] = 0
+    taps = rng.normal(size=2200) * np.exp(-np.arange(2200) * 4 / 2200)
+    taps[0] = -.55 * np.linalg.norm(taps)
+    echo = np.convolve(ref, np.r_[np.zeros(531), taps])[:n] * .45 / np.linalg.norm(taps)
+    noise = rng.normal(0, .00055, n)
+    start = 16384 + 2304
+    q = slice(start, start + 6400)
+    voice = np.convolve(rng.normal(size=6400), np.hanning(22), "same")
+    local = np.zeros(n)
+    local[q] = voice * .5 * np.std(echo[q]) / np.std(voice)
+
+    def send(d):
+        y, stats = run(hop, np.column_stack((ref, d)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        return y[q].astype(float)
+
+    far = send(echo + noise)
+    assert np.linalg.norm(far) < 10**(-25 / 20) * np.linalg.norm(echo[q]), hop
+    y = send(echo + noise + local)
+    sources = np.column_stack((local[q], echo[q]))
+    gain, leak = np.linalg.lstsq(sources, y, rcond=None)[0]
+    snr = 20 * np.log10(np.linalg.norm(local[q]) / max(np.linalg.norm(y - local[q]), 1.e-10))
+    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
+    assert abs(leak) < .1 and snr > 3, (hop, leak, snr)
+    print(f"adaptive, {hop} frames passed diffuse-room speech and echo checks after a pause.")
 
 
 if __name__ == "__main__":
@@ -305,3 +354,4 @@ if __name__ == "__main__":
             check_selective(size, response)
         check_adaptive(size)
         check_dynamic(size)
+        check_diffuse(size)
