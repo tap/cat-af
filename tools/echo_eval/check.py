@@ -192,6 +192,24 @@ def check_startup(hop, render, linear, noise, switch):
             assert not stats[:4].any() and not stats[11], stats
             startup = reduction(linear[:16000], y[prefix:prefix + 16000])
             assert startup > 30, (hop, rms, prefix, startup)
+
+    # A quiet fricative can have about the same RMS as the noise control.
+    # Concentrate it in a band and require a signed local component, while
+    # retaining the first-100-ms leakage limit from the weak onset test.
+    for frequency in (2800, 3200):
+        band = np.hanning(33) * np.cos(2 * np.pi * frequency * np.arange(33) / 16000)
+        white = np.random.default_rng(2201).normal(size=4800)
+        quiet = np.convolve(white, band, "same")
+        quiet = quiet * .003 / np.std(quiet)
+        mic = linear[:4800] + quiet + noise[:4800]
+        y, stats = run(hop, np.column_stack((render[:4800], mic)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        for stop in (1600, 4800):
+            sources = np.column_stack((quiet[:stop], linear[:stop]))
+            gain, leak = np.linalg.lstsq(sources, y[:stop], rcond=None)[0]
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, frequency, stop, gain)
+            assert abs(leak) < .7, (hop, frequency, stop, leak)
+    print(f"adaptive, {hop} frames passed quiet band-limited startup checks.")
     print(f"adaptive, {hop} frames passed noisy startup and mid-playback restart checks.")
 
 

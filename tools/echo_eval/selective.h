@@ -331,11 +331,30 @@ namespace echo_eval {
             mic_floor            = mic_floor > 0 ? std::min(observed, mic_floor * 1.003f) : observed;
         }
 
+        // A quiet fricative can resemble broadband noise. Check
+        // several short lags for structure, including negative correlation.
+        bool structured_lead(std::size_t first, std::size_t end) const noexcept {
+            if (first + 64 > end)
+                return false;
+            float sum = 0;
+            for (std::size_t i = first; i < end; ++i)
+                sum += square(mic[i]);
+            for (std::size_t d = 1; d <= 4; ++d) {
+                float dot = 0;
+                for (std::size_t i = first + d; i < end; ++i)
+                    dot += mic[i] * mic[i - d];
+                if (std::abs(dot) > .5f * sum)
+                    return true;
+            }
+            return false;
+        }
+
         // Only trust a leading voice on its own if we observed silent
         // playback first. A reset or a clip boundary can bisect an ongoing
-        // echo. With unknown history require a distinct rise at the return
-        // and significant foreground relative to that return.
-        bool voice_at_return() const noexcept {
+        // echo. With unknown history look for a distinct rise at the
+        // return. A structured lead can be much quieter, or can obscure
+        // the rise if it strongly exceeds the aligned render spectrum.
+        bool voice_at_return(const evidence& e) const noexcept {
             if (!since_render || since_render > history || lag <= 32 || confidence <= .30f)
                 return false;
             float       leading = 0, arrived = 0;
@@ -350,6 +369,8 @@ namespace echo_eval {
                     ++after;
                 }
             }
+            const auto first    = since_render < N ? N - since_render : 0;
+            const bool distinct = structured_lead(first, first + before);
             if (before < 16 && since_render <= lag + N) {
                 for (std::size_t i = 0; (i + 1) * H + 16 <= lag && (i + 1) * H + N <= since_render; ++i) {
                     leading += startup_energy[i];
@@ -362,7 +383,10 @@ namespace echo_eval {
             arrived /= float(after);
             if (observed_silence)
                 return leading > std::max(1.7e-6f, 4.f * mic_floor);
-            return leading > std::max(1.5f * mic_floor, .035f * arrived) && leading < .55f * arrived;
+            const bool rise = leading < .55f * arrived;
+            if (distinct && leading > std::max(1.7e-6f, 1.5f * mic_floor))
+                return rise || (e.excess > .25f && e.similarity < .65f);
+            return rise && leading > std::max(1.5f * mic_floor, .035f * arrived);
         }
 
         // A pause in a partly learned room can leave a quiet local onset
@@ -404,7 +428,7 @@ namespace echo_eval {
             }
             if (voice_after_pause(e))
                 voice_hold = std::max<std::size_t>(voice_hold, 3200);
-            if (voice_at_return())
+            if (voice_at_return(e))
                 voice_hold = 16000;
             // A new local sound can also arrive after echo begins. Require
             // both spectral excess and poor agreement with the delayed render
