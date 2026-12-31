@@ -1043,23 +1043,6 @@ class canceller {
         return std::abs(x) > real(1) ? std::copysign(real(1), x) : x;
     }
 
-    // A clipped echo can have a valid prediction above full scale. Compare
-    // power before limiting the two channels independently, after subtraction.
-    static bool safe_bank(real* estimate, real* residual, std::size_t stride, real mic) noexcept {
-        real power = real(0);
-        real error = real(0);
-        bool over  = false;
-        for (std::size_t i = 0; i < Hop * stride; i += stride) {
-            const real x = estimate[i], d = residual[i];
-            power += x * x;
-            error += d * d;
-            over        = over || std::abs(x) > real(1);
-            estimate[i] = limit_output(x);
-            residual[i] = limit_output(d);
-        }
-        return power + error <= std::numeric_limits<real>::max() && (!over || power <= real(4) * mic);
-    }
-
     static real finite_or_zero(real x) noexcept {
         return std::abs(x) <= std::numeric_limits<real>::max() ? x : real(0);
     }
@@ -1142,8 +1125,8 @@ class canceller {
                 st.guard.excited += static_cast<std::uint32_t>(Hop);
             }
             const bool shadow = ShadowPartitions > 0 && m_design.numbers().rescue_drop_ratio > real(0);
-            if (!safe_bank(to + 2, to + 1, k_out, mic)
-                || (shadow && !safe_bank(ws.estimate.data(), ws.residual.data(), 1, mic))) {
+            if (!detail::canceller_safe_bank(to + 2, to + 1, Hop, k_out, mic)
+                || (shadow && !detail::canceller_safe_bank(ws.estimate.data(), ws.residual.data(), Hop, 1, mic))) {
                 reject(st, to);
             }
         }
