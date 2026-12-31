@@ -145,9 +145,9 @@ worst-band attenuation is 1.83 and 1.98 dB against a 3 dB maximum. With a quiet
 near end, worst-band echo loss is 37.6 and 38.0 dB against 27. Both paths are
 stable at all 11 return losses in the Annex E loop.
 
-The 16 kHz stability sweep uses 6 dB of headroom and restores the level at the meter.
-Without headroom, peaks reach 1.41, exceeding the normalized input range. Resets
-then increase the span to **15.20 dB**, failing the 6 dB requirement.
+The 16 kHz stability sweep peaks at 1.41 and spans **3.66 dB** unscaled.
+A second run with 6 dB of headroom spans 3.99 dB. Both meet the 5 dB float
+limit inside the 6 dB requirement.
 
 ![The two double-talk measurements band by band at 48 and 16 kHz: the near end's attenuation while it is loud, within the 3 dB of the requirement in every band, and the echo's loss while it is quiet, above the requirement of 27 dB and the target of 33.](figures/echo/double_talk.svg)
 
@@ -155,7 +155,7 @@ Six groups miss a target.
 
 - **Convergence**: 33.6 and 38.9 dB of return loss against 40. Both rates meet
   the requirement, 40 dB by 1.2 s, at 47.8 and 40.8. Only 48 kHz reaches the 46 dB target at 1.2 s.
-- **Stability at 16 kHz**: the return loss spans 3.99 dB against 3.
+- **Stability at 16 kHz**: the return loss spans 3.66 dB against 3.
 - **The hangover at 16 kHz**: 0.5 s after double talk the return loss is 18.3 dB against
   26.
 - **The transfer function's constancy**: the send's response moves 2.84 and 1.83 dB in

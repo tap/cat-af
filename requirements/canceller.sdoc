@@ -1311,15 +1311,25 @@ WHEN: >>>
 The normalized mono Kalman filter at 16 kHz and hop 128 starts with a render impulse of
 0.05 and a microphone sequence of 128 signs at 0.005. The render then plays the signs
 in reverse at 0.1. A separate frozen test substitutes an inverted unit path, then the
-correct unit path, under sustained excitation.
+correct unit path, under sustained excitation. The 256-frame example sees a 300-tap
+unit-energy path, uniform render at 0.015 peak for three seconds then 0.15 with a
+0.7 burst from six to seven seconds. Room noise starts at three seconds at -70 dBFS.
+Repeat with the microphone clipped at unit magnitude.
 <<<
 THEN: >>>
 During acquisition the main and shadow impulse responses each have an absolute tap sum
 of at most eight in exact arithmetic after adaptation. Acquisition ends after 1024 render
-samples in hops with mean square above 1e-4. On any hop, if either model predicts an
-estimate or residual outside [-1, 1] or a nonfinite value, the normalized stage rejects
-the entire result, writes the valid microphone samples and zero estimate, resets both
-banks and increments its rejection count. The aligned predictions peak at 0.8 to within
+samples in adapted hops of positive render energy. Silence and frozen hops do not count.
+For the example, echo reduction exceeds 60 dB in the third second. During the burst
+and the following second it exceeds 50 and 45 dB with float input, 25 and 28 dB
+with clipping. Neither run rejects a hop.
+
+On every hop a nonfinite prediction or residual in either bank rejects the hop.
+An estimate exceeding unit magnitude rejects it if that bank's estimated power
+exceeds four times microphone power. Otherwise limit the output residual and estimate
+independently to [-1, 1] after subtraction. On rejection pass the reference, limit the
+microphone to [-1, 1], replace nonfinite inputs by zero and write a zero estimate.
+Reset both banks and increment the rejection count. The aligned predictions peak at 0.8 to within
 0.0001. The inverted model does not latch. The correct one latches after 20 hops.
 <<<
 RATIONALE: >>>

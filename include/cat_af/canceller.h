@@ -331,7 +331,7 @@ class canceller {
     /// Acquisition progress and lifetime event counts for normalized mono echo processing.
     struct normalization {
         std::uint32_t projections; ///< L1 reductions across the main and shadow banks
-        std::uint32_t excited;     ///< render samples in sufficiently excited acquisition hops
+        std::uint32_t excited;     ///< render samples in non-silent adapted hops
         std::uint32_t rejected;    ///< aggregate predictions rejected before leaving this stage
     };
 
@@ -939,16 +939,6 @@ class canceller {
         if constexpr (k_guarded) {
             guard_hop(st, to);
         }
-        if constexpr (k_normalized) {
-            // Only budget the cold model. A permanent L1 projection prevents
-            // legitimate long paths from converging. Validate every prediction.
-            if (power > real(Hop) * real(1e-4) && st.guard.excited < 1024) {
-                st.guard.excited += static_cast<std::uint32_t>(Hop);
-            }
-            if (!safe_predictions(ws, to)) {
-                reject(st, to);
-            }
-        }
         ++st.hops;
     }
 
@@ -1049,21 +1039,29 @@ class canceller {
         }
     }
 
-    static bool in_range(real x) noexcept {
-        return std::abs(x) <= real(1);
+    static real limit_output(real x) noexcept {
+        return std::abs(x) > real(1) ? std::copysign(real(1), x) : x;
     }
 
-    bool safe_predictions(const workspace& ws, const value_type* to) const noexcept {
-        const bool shadow = ShadowPartitions > 0 && m_design.numbers().rescue_drop_ratio > real(0);
-        for (std::size_t i = 0; i < Hop; ++i) {
-            if (!in_range(to[3 * i + 1]) || !in_range(to[3 * i + 2])) {
-                return false;
-            }
-            if (shadow && (!in_range(ws.estimate[i]) || !in_range(ws.residual[i]))) {
-                return false;
-            }
+    // A clipped echo can have a valid prediction above full scale. Compare
+    // power before limiting the two channels independently, after subtraction.
+    static bool safe_bank(real* estimate, real* residual, std::size_t stride, real mic) noexcept {
+        real power = real(0);
+        real error = real(0);
+        bool over  = false;
+        for (std::size_t i = 0; i < Hop * stride; i += stride) {
+            const real x = estimate[i], d = residual[i];
+            power += x * x;
+            error += d * d;
+            over        = over || std::abs(x) > real(1);
+            estimate[i] = limit_output(x);
+            residual[i] = limit_output(d);
         }
-        return true;
+        return power + error <= std::numeric_limits<real>::max() && (!over || power <= real(4) * mic);
+    }
+
+    static real finite_or_zero(real x) noexcept {
+        return std::abs(x) <= std::numeric_limits<real>::max() ? x : real(0);
     }
 
     // Discard this update in both banks. Preserve fault and projection counts.
@@ -1074,8 +1072,8 @@ class canceller {
         const bool non_finite = st.counters[0].non_finite;
         for (std::size_t i = 0; i < Hop; ++i) {
             const auto x = st.held[2 * i], d = st.held[2 * i + 1];
-            to[3 * i]     = in_range(x) ? x : real(0);
-            to[3 * i + 1] = in_range(d) ? d : real(0);
+            to[3 * i]     = finite_or_zero(x);
+            to[3 * i + 1] = limit_output(finite_or_zero(d));
             to[3 * i + 2] = real(0);
         }
         reset(st);
@@ -1129,14 +1127,25 @@ class canceller {
         }
         c.non_finite = c.non_finite || !detail::canceller_finite(tested);
         write_frames(st, ws, m, to);
-        explain(st, ws, m);
+        const real mic = explain(st, ws, m);
         if constexpr (k_guarded) {
             if (m_design.numbers().adapt) {
                 guard_shadow(st, ws, m, raw(st, m));
             }
         }
         if constexpr (k_kalman) {
-            rescue(st, ws, m, frozen, active);
+            rescue(st, ws, m, frozen, active, mic);
+        }
+        if constexpr (k_normalized) {
+            // Every adapted hop with nonzero render energy counts, even on quiet lines.
+            if (!frozen && st.guard.excited < 1024 && detail::canceller_energy(st.previous.data(), Hop) > real(0)) {
+                st.guard.excited += static_cast<std::uint32_t>(Hop);
+            }
+            const bool shadow = ShadowPartitions > 0 && m_design.numbers().rescue_drop_ratio > real(0);
+            if (!safe_bank(to + 2, to + 1, k_out, mic)
+                || (shadow && !safe_bank(ws.estimate.data(), ws.residual.data(), 1, mic))) {
+                reject(st, to);
+            }
         }
         else {
             static_cast<void>(active);
@@ -1144,10 +1153,11 @@ class canceller {
     }
 
     /// Microphone m's explained ratio, of the estimate in the workspace.
-    static void explain(state& st, const workspace& ws, std::size_t m) noexcept {
+    static real explain(state& st, const workspace& ws, std::size_t m) noexcept {
         const real estimated     = detail::canceller_energy(ws.estimate.data(), Hop);
         const real microphone    = detail::canceller_energy_strided(st.held.data() + Refs + m, Hop, k_in);
         st.counters[m].explained = detail::canceller_explained(estimated, microphone);
+        return microphone;
     }
 
     /// The prewhitened hop after the raw ring: the receive tracker, the prewhitened rings'
@@ -1176,11 +1186,11 @@ class canceller {
         detail::canceller_counters<real>& c = st.counters[m];
         estimate(Partitions, raw(st, m), ws, st.filter.data() + m * k_cells * k_bins);
         write_frames(st, ws, m, to);
-        explain(st, ws, m);
+        const real mic    = explain(st, ws, m);
         const real tested = adapt ? whitened_core(st, ws, m) : detail::canceller_energy(ws.residual.data(), Hop);
         c.non_finite      = c.non_finite || !detail::canceller_finite(tested);
         if constexpr (k_kalman) {
-            rescue(st, ws, m, !adapt, active); // the latch alone: no rescue is designed with prewhitening
+            rescue(st, ws, m, !adapt, active, mic); // the latch alone: no rescue is designed with prewhitening
         }
         else {
             static_cast<void>(active);
@@ -1270,7 +1280,7 @@ class canceller {
     }
 
     /// The Kalman core's shadow, latch and rescues of microphone m, after its hop.
-    void rescue(state& st, workspace& ws, std::size_t m, bool frozen, bool active) const noexcept {
+    void rescue(state& st, workspace& ws, std::size_t m, bool frozen, bool active, real mic) const noexcept {
         const canceller_numbers<real>&    n          = m_design.numbers();
         detail::canceller_counters<real>& c          = st.counters[m];
         const bool                        shadowed   = ShadowPartitions > 0 && n.rescue_drop_ratio > real(0);
@@ -1288,7 +1298,6 @@ class canceller {
             // decays confidence instead of certifying convergence in silence.
             if (!c.latched) {
                 const real reference = detail::canceller_energy_strided(st.held.data(), Hop, k_in);
-                const real mic       = detail::canceller_energy_strided(st.held.data() + Refs, Hop, k_in);
                 const bool excited   = reference > real(Hop) * real(1e-8) && mic > real(Hop) * real(1e-10);
                 const bool plausible = c.explained > real(0.5) && c.explained < real(2);
                 if (excited && plausible && main_power < mic * (real(1) - n.converge_ratio)) {

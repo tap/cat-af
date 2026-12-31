@@ -634,6 +634,51 @@ namespace {
         }
     }
 
+    // @relation(CAF-CANCELLER-068, scope=function)
+    TYPED_TEST(canceller_formats, NormalizedEchoKeepsFiniteSamplesAndLimitsOnlyTheOutput) {
+        using sample  = TypeParam;
+        using stage_t = cat_af::canceller<sample, 1, 1, 128, 16, cat_af::kalman, cat_af::no_prewhitening,
+                                          cat_af::no_guard, 2, cat_af::kalman_policy::normalized>;
+        auto table    = cn::kalman_defaults<sample>();
+        table.adapt   = false;
+        const stage_t       c{stage_t::design_type::from_table(table)};
+        memory<stage_t>     m(c);
+        std::vector<sample> in(256, sample(0));
+        for (std::size_t i = 0; i < 8; ++i) {
+            run_in(c, m, in, 128);
+        }
+        EXPECT_EQ(m.state->guard.excited, 0u);
+        for (std::size_t k = 0; k < 129; ++k) {
+            m.state->filter[k].re = sample(1);
+        }
+        in[0]           = sample(1.25);
+        in[1]           = sample(1.125);
+        in[3]           = sample(-1.25);
+        const auto good = run_in(c, m, in, 128);
+        EXPECT_EQ(m.state->guard.rejected, 0u);
+        EXPECT_EQ(m.state->guard.excited, 0u);
+        EXPECT_EQ(good[0], in[0]);
+        EXPECT_NEAR(good[1], -0.125, 0.0001);
+        EXPECT_EQ(good[2], sample(1));
+        EXPECT_EQ(good[4], sample(-1));
+        for (std::size_t k = 0; k < 129; ++k) {
+            m.state->filter[k].re = sample(8);
+        }
+        const auto dry = run_in(c, m, in, 128);
+        EXPECT_EQ(m.state->guard.rejected, 1u);
+        EXPECT_EQ(dry[0], in[0]);
+        EXPECT_EQ(dry[1], sample(1));
+        EXPECT_EQ(dry[2], sample(0));
+        EXPECT_EQ(dry[4], sample(-1));
+        in[0]              = std::numeric_limits<sample>::infinity();
+        in[3]              = std::numeric_limits<sample>::quiet_NaN();
+        const auto invalid = run_in(c, m, in, 128);
+        EXPECT_EQ(m.state->guard.rejected, 2u);
+        EXPECT_EQ(invalid[0], sample(0));
+        EXPECT_EQ(invalid[1], sample(1));
+        EXPECT_EQ(invalid[4], sample(0));
+    }
+
     // Both references see the same denominator. Check the gain, both variance
     // downdates and the covariance in a bin with a known weak input.
     // @relation(CAF-CANCELLER-067, scope=function)
