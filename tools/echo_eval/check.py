@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
@@ -382,7 +383,7 @@ def check_adaptive(hop, seed=971):
 def check_shared_band(hop):
     """A level change and speech in the playback band need not imply a new room."""
     for width in (9, 17, 25):
-        rng = np.random.default_rng(5234)
+        rng = np.random.default_rng(seed)
         count = 80000
 
         def source(rms):
@@ -409,9 +410,9 @@ def check_shared_band(hop):
     print(f"adaptive, {hop} frames passed simultaneous playback fade and low-band speech.")
 
 
-def check_shared_pitch(hop):
+def check_shared_pitch(hop, seed):
     """Briefly matching pitches must not displace a correctly fitted echo."""
-    rng = np.random.default_rng(5234)
+    rng = np.random.default_rng(seed)
     count, start, delay = 64000, 48000, 160
 
     def source(rms):
@@ -435,17 +436,17 @@ def check_shared_pitch(hop):
     error = np.linalg.norm(local[q] - y[q])
     assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
     assert abs(leak) < .1 and error < .1 * np.linalg.norm(local[q]), (hop, leak, error)
-    print(f"adaptive, {hop} frames passed shared pitch in a stationary room.")
+    print(f"adaptive, {hop} frames passed shared pitch in a stationary room at seed {seed}.")
 
 
-def check_handoff(hop):
+def check_handoff(hop, seed, width=25):
     """A temporary predictor must not sustain an echo after the normal send recovers."""
-    rng = np.random.default_rng(9034)
+    rng = np.random.default_rng(seed)
     n = 80000
     start = 49152 + rng.integers(1, 256)
     t = np.arange(n) / 16000
     source = np.convolve(rng.uniform(-.32, .32, n), [.2, .6, .2], "same")
-    filtered = np.convolve(source, np.hanning(25), "same")
+    filtered = np.convolve(source, np.hanning(width), "same")
     filtered *= np.linalg.norm(source) / np.linalg.norm(filtered)
     render = filtered * (.62 + .36 * np.sin(2 * np.pi * (3 * t + .4 * t**2)))
     noise = rng.normal(0, .00033, n)
@@ -464,11 +465,63 @@ def check_handoff(hop):
     local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
     y, stats = run(hop, np.column_stack((render, echo + noise + local)), "adaptive")
     assert not stats[:4].any() and not stats[11], stats
-    gain, leak = np.linalg.lstsq(np.column_stack((local[q], echo[q])), y[q], rcond=None)[0]
-    snr = 20 * np.log10(np.linalg.norm(local[q]) / max(np.linalg.norm(y[q] - local[q]), 1.e-10))
-    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
-    assert abs(leak) < .3 and snr > -2, (hop, leak, snr)
-    print(f"adaptive, {hop} frames passed sustained speech during room recovery.")
+    # A weak peak in a short room can still be a real move. Include
+    # the first 100 ms for the ambiguous 17-sample render.
+    windows = (q, slice(start, start + 1600)) if width == 17 else (q,)
+    for window in windows:
+        sources = np.column_stack((local[window], echo[window]))
+        gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
+        error = np.linalg.norm(y[window] - local[window])
+        snr = 20 * np.log10(np.linalg.norm(local[window]) / max(error, 1.e-10))
+        assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, seed, width, window, gain)
+        assert abs(leak) < .3 and snr > -2, (hop, seed, width, window, leak, snr)
+    if seed == 9040:
+        # Score the handoff separately. Keeping the temporary path at
+        # full weight leaves more error than speech after the attack.
+        settled = slice(start + 1600, q.stop)
+        assert np.linalg.norm(y[settled] - local[settled]) < np.linalg.norm(local[settled]), (hop, seed)
+    print(f"adaptive, {hop} frames passed sustained speech during recovery at seed {seed}, width {width}.")
+
+
+def check_voiced(hop):
+    """Pitch aliases at new syllables must not open the send in a fixed room."""
+    n = 16 * 16000
+
+    def resonator(x, frequency, bandwidth):
+        w = 2 * np.pi * frequency / 16000
+        k = np.arange(800)
+        taps = np.exp(-np.pi * bandwidth / 16000)**k * np.sin((k + 1) * w) / np.sin(w)
+        return np.convolve(x, taps)[:len(x)]
+
+    # Score the quarter seconds where the false starts occurred. A
+    # whole-clip average hides short bursts at syllable boundaries.
+    for seed, start in ((4, 213632), (11, 163456), (15, 215296)):
+        rng = np.random.default_rng(seed)
+        render = np.zeros(n)
+        i = 0
+        while i < n - 6000:
+            m = int(rng.integers(1600, 5600))
+            t = np.arange(m) / 16000
+            pitch = rng.uniform(90, 250) * (1 + rng.uniform(-.15, .15) * t / t[-1])
+            pulses = np.diff(np.floor(np.cumsum(pitch) / 16000), prepend=0.) + .01 * rng.normal(size=m)
+            vowel = np.convolve(pulses, .9**np.arange(80))[:m]
+            vowel = resonator(vowel, rng.uniform(280, 800), 90)
+            vowel = resonator(vowel, rng.uniform(900, 2200), 120)
+            vowel -= vowel.mean()
+            envelope = np.sqrt(np.sin(np.pi * (np.arange(m) + .5) / m))
+            render[i:i + m] = vowel * (envelope * rng.uniform(.4, 1) / np.std(vowel))
+            i += m + int(rng.integers(300, 2500))
+        render = .06 * render / np.std(render[:i])
+        delay = rng.integers(60, 700)
+        taps = rng.normal(size=1120) * np.exp(-np.arange(1120) / rng.uniform(80, 215))
+        taps[0] = rng.uniform(.5, .95) * np.linalg.norm(taps)
+        echo = np.convolve(render, np.r_[np.zeros(delay), taps])[:n] * .46 / np.linalg.norm(taps)
+        y, stats = run(hop, np.column_stack((render, echo + rng.normal(0, .0002, n))), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        q = slice(start, start + 4000)
+        loss = 20 * np.log10(np.linalg.norm(echo[q]) / max(np.linalg.norm(y[q]), 1.e-10))
+        assert loss > 30, (hop, seed, q, loss)
+    print(f"adaptive, {hop} frames passed stationary voiced playback checks.")
 
 
 def check_dynamic(hop, seed=6732):
@@ -482,13 +535,15 @@ def check_dynamic(hop, seed=6732):
     ref = source * modulation
     noise = rng.normal(0, .00033, n)
 
-    def room(delay, gain):
-        h = rng.normal(size=1120) * np.exp(-np.arange(1120) / 215)
-        h[0] = gain * np.linalg.norm(h)
-        taps = np.r_[np.zeros(delay), h]
+    # Preserve the random stream for rerunning the same move in longer rooms.
+    room_rng = deepcopy(rng)
 
-        def apply(x):
-            return np.convolve(x, taps)[:n] * .46 / np.linalg.norm(h)
+    def room(delay, gain, decay=215, length=1120, generator=rng):
+        h = generator.normal(size=length) * np.exp(-np.arange(length) / decay)
+        h[0] = gain * np.linalg.norm(h)
+
+        def apply(x, lag=delay):
+            return np.convolve(x, np.r_[np.zeros(lag), h])[:n] * .46 / np.linalg.norm(h)
 
         return apply
 
@@ -561,6 +616,44 @@ def check_dynamic(hop, seed=6732):
             assert loss > 30, (seed, hop, scenario, window, loss)
         local = check_overlap(scenario, echo, change)
 
+    def check_talker(playback, width, start, length):
+        echo = shift(playback, start)
+        segment = slice(start, start + length)
+        weak = np.zeros(n)
+        talker = np.convolve(np.random.default_rng(1563).normal(size=length), np.hanning(17), "same")
+        weak[segment] = .5 * talker * np.std(echo[segment]) / np.std(talker)
+        mic = echo + noise + weak
+        y, stats = run(hop, np.column_stack((playback, mic)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        # Score the first 50 ms separately on the original aligned moves.
+        # Check the first 100 ms and the entire utterance at every offset.
+        windows = [slice(start, start + 1600), segment]
+        if start == change and length == len(voice):
+            windows.insert(0, slice(start, start + 800))
+        for window in windows:
+            sources = np.column_stack((weak[window], echo[window]))
+            gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
+            snr = ratio(weak[window], y[window] - weak[window])
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, window, gain)
+            assert abs(leak) < .3 and snr > -2, (seed, hop, width, window, leak, snr)
+
+        if hop == 256 and start - change in (64, 112):
+            # The send still includes these already-cancelled samples.
+            prefix = slice(change, start)
+            assert ratio(mic[prefix], y[prefix]) > 15, (hop, prefix)
+        if width in (9, 17) and start == change:
+            tail = slice(segment.stop, segment.stop + 1600)
+            loss = ratio(echo[tail], y[tail])
+            assert loss > 30, (seed, hop, width, tail, loss)
+        return mic
+
+    def check_echo_only(playback, echo, label):
+        y, stats = run(hop, np.column_stack((playback, echo + noise)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        for window in (slice(change, change + 1600), q):
+            loss = ratio(echo[window], y[window])
+            assert loss > 30, (seed, hop, label, window, loss)
+
     # The broadband recovery path can hide a false voice hold during
     # ordinary displacement. Keep noise, room taps and modulation fixed.
     if 6732 <= seed <= 6756:
@@ -582,40 +675,50 @@ def check_dynamic(hop, seed=6732):
                     assert not stats[:4].any() and not stats[11], stats
                     scores.append(ratio(echo[window], y[window]))
                 assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, start, scores)
-                return echo
 
-            echo = check_move(change)
+            check_move(change)
             if width in (9, 17, 25) and seed == 6732:
-                # A hop straddling two rooms should not trigger a false
-                # voice hold. Keep the full far-only attenuation bounds.
                 check_move(change + 48)
-                # Rejecting every in-band peak also mutes an independent
-                # weak talker who starts exactly when the path changes.
-                weak = np.zeros(n)
-                talker = np.convolve(np.random.default_rng(1563).normal(size=len(voice)), np.hanning(17), "same")
-                weak[q] = .5 * talker * np.std(echo[q]) / np.std(talker)
-                y, stats = run(hop, np.column_stack((playback, echo + noise + weak)), "adaptive")
-                assert not stats[:4].any() and not stats[11], stats
-                # Score the first 50 and 100 ms separately. The rest of the
-                # utterance can hide a completely suppressed first syllable.
-                for window in (slice(change, change + 800), slice(change, change + 1600), q):
-                    sources = np.column_stack((weak[window], echo[window]))
-                    gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
-                    snr = ratio(weak[window], y[window] - weak[window])
-                    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, window, gain)
-                    assert abs(leak) < .3 and snr > -2, (seed, hop, width, window, leak, snr)
-
+                mic = check_talker(playback, width, change, len(voice))
                 if width in (9, 17):
-                    # These two render bands are normally suppressed again
-                    # immediately after speech. Do not leave the send open.
-                    tail = slice(q.stop, q.stop + 1600)
-                    loss = ratio(echo[tail], y[tail])
-                    assert loss > 30, (seed, hop, width, tail, loss)
+                    # End at different playback levels, including peaks.
+                    for length in (3200, 8000, 12000, 15000):
+                        check_talker(playback, width, change, length)
                 if width == 17:
-                    # Interrupt the fit once while collecting the onset and
-                    # once during subtraction. Neither state may survive.
+                    for offset in range(hop // 16, hop, hop // 16):
+                        check_talker(playback, width, change + offset, len(voice))
+                    # Interrupt both onset collection and subtraction.
                     for fault in (change + hop, change + 2048):
-                        check_restart(playback, echo + noise + weak, fault, 0)
+                        check_restart(playback, mic, fault, 0)
+
+                    # Disconnect the acoustic path while the temporary
+                    # filter is live. It must not synthesize echo into a
+                    # microphone that now contains only background noise.
+                    cut = change + 4096
+                    silent = np.r_[mic[:cut], noise[cut:]]
+                    y, stats = run(hop, np.column_stack((playback, silent)), "adaptive")
+                    assert not stats[:4].any() and not stats[11], stats
+                    first = slice(cut, cut + hop)
+                    loss = ratio(shift(playback)[first], y[first])
+                    assert loss > 30, (hop, cut, loss)
+
+            if width == 17 and seed in (6732, 6738):
+                for decay, length in ((450, 2340), (600, 3120)):
+                    # Reproduce the three room draws above with a longer
+                    # tail. The first draw belongs to the compressor case.
+                    make_room = partial(room, decay=decay, length=length, generator=deepcopy(room_rng))
+                    make_room(197, .85)
+                    before = make_room(117, .92)(playback)
+                    after = make_room(489, -.58)(playback)
+                    check_echo_only(playback, np.r_[before[:change], after[change:]], ("decay", decay))
+
+            if width == 17 and seed in (6732, 6735):
+                # Include lags past the predictor and past the render
+                # history left at the end of onset collection.
+                delays = (1500, 1650, 1800, 1950) if seed == 6732 else (1650, 1950)
+                for delay in delays:
+                    echo = np.r_[fixed(playback)[:change], other(playback, delay)[change:]]
+                    check_echo_only(playback, echo, ("delay", delay))
         if seed == 6732:
             print(f"adaptive, {hop} frames passed low-pass room changes with weak speech at seed {seed}.")
 
@@ -680,8 +783,15 @@ if __name__ == "__main__":
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
         check_shared_band(size)
-        check_shared_pitch(size)
-        check_handoff(size)
+        for seed in (5234, 5258):
+            check_shared_pitch(size, seed)
+        check_handoff(size, 9034)
+        check_handoff(size, 9034, 17)
+        # The first exercises the blend, the second the power guard.
+        check_handoff(size, 9040 if size == 128 else 9036)
+        # A later peak is stronger than the direct arrival.
+        check_handoff(size, 9039)
+        check_voiced(size)
         # Cuts through ongoing echo and a late mute during established speech.
         for seed in (1375, 1475):
             check_adaptive(size, seed)

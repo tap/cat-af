@@ -875,8 +875,7 @@ namespace echo_eval {
                                  && estimate_error < -.25f * std::max(error_power, estimate_power);
                 const bool lost = !moving && anchored >= lock_time && !change.remaining && e.low_render > .5f
                                   && e.residual_low > .45f && e.ratio > .30f && e.related > .5f;
-                weak_speech.observe(e.ratio < .12f && reliable >= 5400, lost, anchor, render, whitened, mic.data() + H,
-                                    error.data() + H);
+                weak_speech.observe(e.ratio < .12f && reliable >= 5400, lost, anchor, render, whitened, mic, error);
             }
             for (std::size_t k = 0; k <= H; ++k) {
                 const auto  d = input[k], r = residual[k], x = reference[k];
@@ -1084,13 +1083,15 @@ namespace echo_eval {
             if constexpr (Adaptive)
                 track_acquisition();
             track();
+            if constexpr (Adaptive)
+                weak_speech.track(cross);
             analyze(render.data() + history + 1 - lag, reference);
             analyze(mic.data(), input);
             analyze(error.data(), residual);
             bool local = suppress();
             synthesize(out);
             if constexpr (Adaptive)
-                local = weak_speech.send(render, mic.data(), out) || local;
+                local = weak_speech.send(render, mic, out) || local;
             if (queued)
                 out = direct;
             queue_direct();
