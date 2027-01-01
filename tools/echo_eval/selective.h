@@ -52,9 +52,9 @@ namespace echo_eval {
         std::array<float, history / H> startup_energy{};
         bool                           observed_silence{}, render_quiet{};
 
-        std::size_t                                               anchor{}, moving{}, change_voice{}, low_hold{};
-        std::size_t                                               anchored{}, pending{}, support{};
-        bool                                                      inverted{};
+        std::size_t anchor{}, moving{}, change_voice{}, change_pending{}, low_hold{};
+        std::size_t anchored{}, pending{}, support{};
+        bool        inverted{};
         std::array<catenae::complex<float>, Adaptive ? H + 1 : 0> echo_cross{};
         std::array<float, Adaptive ? H + 1 : 0>                   history_power{};
 
@@ -281,9 +281,14 @@ namespace echo_eval {
                 float excess_noise = 0;
                 if constexpr (Adaptive)
                     excess_noise = 14.f * H * H * std::clamp(mic_floor - 1.e-6f, 0.f, 9.e-6f);
-                const float correction  = std::min(.08f, excess_noise / (e.mic + 1.e-6f));
-                const float increase    = unit((e.ratio - .004f - correction) * 100.f);
-                const float novelty     = unit((e.peak - .16f) * 7.f);
+                const float correction = std::min(.08f, excess_noise / (e.mic + 1.e-6f));
+                const float increase   = unit((e.ratio - .004f - correction) * 100.f);
+                // A peak in a quiet bin can come from the measured
+                // background. While the echo fit is still improving,
+                // do not let that peak alone start a speech hold.
+                const bool settling = Adaptive && observed_silence && !near_hold && confidence > .45f && e.ratio < .12f
+                                      && e.residual_ratio < leakage;
+                const float novelty     = settling ? 0.f : unit((e.peak - .16f) * 7.f);
                 const float accurate    = unit((.009f - leakage) * 180.f);
                 const float small_error = unit((.22f - e.ratio) * 18.f);
                 const float preserve    = recovery ? std::max(small_error, unit((.78f - e.related) * 10.f)) : 1.f;
@@ -665,13 +670,20 @@ namespace echo_eval {
             // envelope or an unusually strong independent residual peak.
             const bool distinct = e.excess > (H == 128 ? .012f : .035f) && (e.related < .8f || e.similarity < .8f);
             const bool peak     = (e.peak > 2.f && e.excess > .005f) || (e.peak > 6.f && e.similarity < .78f);
-            // A narrow render can leave a large peak in the same
-            // band when its delay changes. Require independent power.
-            const bool shared_band = e.low_render > .5f && e.residual_low > .5f;
-            const bool independent = !shared_band || std::abs(e.residual_low - e.low_render) > .15f;
+            // A single narrowband echo peak during displacement can
+            // masquerade as speech. Confirm ambiguous peaks with a
+            // second cue within 64 ms before starting the longer hold.
+            change_pending = tick(change_pending);
             if ((moving || support) && e.mic > H * H * 4.e-6f && e.ratio > .10f
-                && ((!shared_band && (distinct || peak)) || (independent && e.excess > .08f)))
-                change_voice = 4000;
+                && (distinct || peak || e.excess > .08f)) {
+                const bool shared = e.low_render > .5f && e.residual_low > .5f;
+                if (!shared || e.excess > .12f || change_pending || change_voice)
+                    change_voice = 4000;
+                // A peak relative to a nearly empty bin alone is
+                // insufficient to arm confirmation on the next frame.
+                if (distinct || e.ratio > 1.f || e.excess > .025f || e.peak > 6.f)
+                    change_pending = 1024;
+            }
         }
 
         // Fit the part of the residual still correlated with the render
@@ -1007,7 +1019,7 @@ namespace echo_eval {
             paused   = 0;
             inverted = false;
             anchored = pending = support = 0;
-            anchor = moving = change_voice = low_hold = 0;
+            anchor = moving = change_voice = change_pending = low_hold = 0;
             if constexpr (Adaptive)
                 short_path.age = short_path.hold = 0;
             noise_supported  = 0;

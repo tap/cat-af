@@ -191,7 +191,7 @@ def check_startup(hop, render, linear, noise, switch, seed, taps):
             scores.append(reduction(target, y[start:start + len(target)]))
         assert scores[1] > 15 and scores[1] >= scores[0] - .2, (seed, hop, restart, scores)
 
-    if seed != 971:
+    if seed not in (971, 975):
         return
 
     # The first arrival can be much weaker than a later reflection.
@@ -209,7 +209,7 @@ def check_startup(hop, render, linear, noise, switch, seed, taps):
             assert not stats[:4].any() and not stats[11], stats
             loss = reduction(echo[:16000], y[prefix:prefix + 16000])
             assert loss > 30, (hop, gap, fraction, prefix, loss)
-    print(f"adaptive, {hop} frames passed weaker direct arrival checks.")
+    print(f"adaptive, {hop} frames passed weaker direct arrival checks at seed {seed}.")
 
     def backgrounds(length, rms, prefix):
         white = noise[:length] * (rms / .0004)
@@ -260,8 +260,8 @@ def check_startup(hop, render, linear, noise, switch, seed, taps):
             gain, leak = np.linalg.lstsq(sources, y[:stop], rcond=None)[0]
             assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, frequency, stop, gain)
             assert abs(leak) < .7, (hop, frequency, stop, leak)
-    print(f"adaptive, {hop} frames passed quiet band-limited startup checks.")
-    print(f"adaptive, {hop} frames passed noisy startup and mid-playback restart checks.")
+    print(f"adaptive, {hop} frames passed quiet band-limited startup checks at seed {seed}.")
+    print(f"adaptive, {hop} frames passed noisy startup and mid-playback restart checks at seed {seed}.")
 
 
 def check_adaptive(hop, seed=971):
@@ -509,6 +509,19 @@ def check_dynamic(hop, seed=6732):
                 assert not stats[:4].any() and not stats[11], stats
                 scores.append(ratio(echo[q], y[q]))
             assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, scores)
+            if width == 25 and seed == 6732:
+                # Rejecting every in-band peak also mutes an independent
+                # weak talker who starts exactly when the path changes.
+                weak = np.zeros(n)
+                talker = np.convolve(np.random.default_rng(1563).normal(size=len(voice)), np.hanning(17), "same")
+                weak[q] = .5 * talker * np.std(echo[q]) / np.std(talker)
+                y, stats = run(hop, np.column_stack((playback, echo + noise + weak)), "adaptive")
+                assert not stats[:4].any() and not stats[11], stats
+                sources = np.column_stack((weak[q], echo[q]))
+                gain, leak = np.linalg.lstsq(sources, y[q], rcond=None)[0]
+                snr = ratio(weak[q], y[q] - weak[q])
+                assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, gain)
+                assert abs(leak) < .3 and snr > -2, (seed, hop, width, leak, snr)
 
     # Leave time for the recovery mask to engage before a new talker
     # enters. Use the same gain, leakage and SNR bounds at both onsets.
