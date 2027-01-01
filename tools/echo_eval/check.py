@@ -509,7 +509,7 @@ def check_dynamic(hop, seed=6732):
                 assert not stats[:4].any() and not stats[11], stats
                 scores.append(ratio(echo[q], y[q]))
             assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, scores)
-            if width == 25 and seed == 6732:
+            if width in (9, 17, 25) and seed == 6732:
                 # Rejecting every in-band peak also mutes an independent
                 # weak talker who starts exactly when the path changes.
                 weak = np.zeros(n)
@@ -517,11 +517,14 @@ def check_dynamic(hop, seed=6732):
                 weak[q] = .5 * talker * np.std(echo[q]) / np.std(talker)
                 y, stats = run(hop, np.column_stack((playback, echo + noise + weak)), "adaptive")
                 assert not stats[:4].any() and not stats[11], stats
-                sources = np.column_stack((weak[q], echo[q]))
-                gain, leak = np.linalg.lstsq(sources, y[q], rcond=None)[0]
-                snr = ratio(weak[q], y[q] - weak[q])
-                assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, gain)
-                assert abs(leak) < .3 and snr > -2, (seed, hop, width, leak, snr)
+                # Score the first 100 ms independently. The rest of the
+                # utterance can hide a completely suppressed first syllable.
+                for window in (slice(change, change + 1600), q):
+                    sources = np.column_stack((weak[window], echo[window]))
+                    gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
+                    snr = ratio(weak[window], y[window] - weak[window])
+                    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, window, gain)
+                    assert abs(leak) < .3 and snr > -2, (seed, hop, width, window, leak, snr)
 
     # Leave time for the recovery mask to engage before a new talker
     # enters. Use the same gain, leakage and SNR bounds at both onsets.
