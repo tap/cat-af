@@ -383,7 +383,7 @@ def check_adaptive(hop, seed=971):
 def check_shared_band(hop):
     """A level change and speech in the playback band need not imply a new room."""
     for width in (9, 17, 25):
-        rng = np.random.default_rng(seed)
+        rng = np.random.default_rng(5234)
         count = 80000
 
         def source(rms):
