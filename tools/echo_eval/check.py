@@ -465,9 +465,13 @@ def check_handoff(hop, seed, width=25):
     local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
     y, stats = run(hop, np.column_stack((render, echo + noise + local)), "adaptive")
     assert not stats[:4].any() and not stats[11], stats
-    # A weak peak in a short room can still be a real move. Include
-    # the first 100 ms for the ambiguous 17-sample render.
-    windows = (q, slice(start, start + 1600)) if width == 17 else (q,)
+    # Weak local speech can create several competing peaks too.
+    # Keep the early windows audible when the render isn't periodic.
+    windows = [q]
+    if width in (9, 17) or seed == 9037:
+        windows.append(slice(start, start + 1600))
+    if seed == 9037 and hop == 256:
+        windows.append(slice(start, start + 800))
     for window in windows:
         sources = np.column_stack((local[window], echo[window]))
         gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
@@ -475,7 +479,14 @@ def check_handoff(hop, seed, width=25):
         snr = 20 * np.log10(np.linalg.norm(local[window]) / max(error, 1.e-10))
         assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, seed, width, window, gain)
         assert abs(leak) < .3 and snr > -2, (hop, seed, width, window, leak, snr)
-    if seed == 9040:
+    if seed == 9040 and hop == 256:
+        # In the same room with no talker, the new prediction used
+        # to replace a nearly silent send with an audible echo.
+        y, stats = run(hop, np.column_stack((render, echo + noise)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        loss = 20 * np.log10(np.linalg.norm(echo[q]) / max(np.linalg.norm(y[q]), 1.e-10))
+        assert loss > 30, (hop, seed, q, loss)
+    if seed == 9040 and hop == 128:
         # Score the handoff separately. Keeping the temporary path at
         # full weight leaves more error than speech after the attack.
         settled = slice(start + 1600, q.stop)
@@ -787,10 +798,13 @@ if __name__ == "__main__":
             check_shared_pitch(size, seed)
         check_handoff(size, 9034)
         check_handoff(size, 9034, 17)
-        # The first exercises the blend, the second the power guard.
-        check_handoff(size, 9040 if size == 128 else 9036)
-        # A later peak is stronger than the direct arrival.
+        check_handoff(size, 9037)
         check_handoff(size, 9039)
+        check_handoff(size, 9040)
+        check_handoff(size, 9041, 9)
+        if size == 256:
+            check_handoff(size, 9036)
+            check_handoff(size, 9036, 17)
         check_voiced(size)
         # Cuts through ongoing echo and a late mute during established speech.
         for seed in (1375, 1475):

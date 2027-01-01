@@ -30,7 +30,7 @@ namespace echo_eval {
         using history                          = std::array<float, History + 2 * H + 1>;
         static_assert(H == 128 || H == 256);
         static_assert(span >= 2 * H && span % H == 0 && H % stride == 0);
-        static_assert(History >= span + taps);
+        static_assert(History >= span + taps && span - H > 200);
 
         samples                     onset{};
         filter                      impulse{};
@@ -122,6 +122,20 @@ namespace echo_eval {
             return std::isfinite(score) ? score : 0.f;
         }
 
+        // Several competing lags can come from independent talkers.
+        // Check for a repeating render waveform at pitch periods of
+        // 3 to 12.5 ms before treating them as aliases of one voice.
+        static bool periodic(const float* x, std::size_t count) noexcept {
+            for (std::size_t period = 48; period <= 200; ++period) {
+                const auto  n      = count - period;
+                const float cross  = dot(x, x + period, n);
+                const float energy = dot(x, x, n) * dot(x + period, x + period, n);
+                if (cross > 0 && cross * cross > .25f * energy)
+                    return true;
+            }
+            return false;
+        }
+
         // The lag tracker's history still includes the old room. Search
         // only the first 32 ms of the new signal, including alternate
         // reflections. Any plausible echo-only fit vetoes the override.
@@ -158,20 +172,20 @@ namespace echo_eval {
             // correction for weak peaks: a second voice also weakens them.
             const float tail      = tail_fraction();
             const float coherence = std::max(strongest / power, 1.f / 3.f);
-            const float limit     = std::clamp(tail / (.04f * coherence), 3.f, 10.f);
-            // Three similar peaks can be aliases of the same pitch.
-            // Watch for a neighbor within 12.5 ms (80 Hz), and reject
-            // near ties even when the peaks are more widely spaced.
-            bool  nearby    = false;
-            float best_cost = 0;
-            auto  chosen    = lag;
+            // Reaching into the previous hop adds uncertainty about
+            // which samples were recorded in the old room.
+            const float floor     = 3.f * (1.f + float(back) / span);
+            const float limit     = std::clamp(tail / (.04f * coherence), floor, 10.f);
+            float       best_cost = 0;
+            auto        chosen    = lag;
             for (int i = 0; i < 3; ++i) {
-                const auto peak       = std::max_element(scores.begin(), scores.begin() + last + 1);
-                const auto d          = std::size_t(peak - scores.begin());
-                const auto separation = distance(lag, d);
-                nearby                = nearby || (i != 0 && separation <= 200);
-                if (i == 2 && *peak > (nearby ? .75f : .9f) * strongest)
-                    return false;
+                const auto peak = std::max_element(scores.begin(), scores.begin() + last + 1);
+                const auto d    = std::size_t(peak - scores.begin());
+                if (i == 2 && *peak > .75f * strongest) {
+                    const auto* winner = reference.data() + History - lag + skip;
+                    if (*peak > .9f * strongest || periodic(winner, span - skip))
+                        return false;
+                }
                 const auto* x    = render.data() + start - (std::max(d, lead) - lead) - (taps - 1);
                 const float cost = fit(x, .0036f);
                 if (!(cost > limit))
@@ -355,16 +369,17 @@ namespace echo_eval {
             }
             const bool stop = remaining <= H || residual_energy < .05f * mic_energy;
             train(x, mic, begin);
-            // Preserve the onset. After 32 ms let a quieter normal send
-            // contribute 1/8. After 100 ms favor it unless it is nearly
-            // muted or louder than the temporary path.
+            // After 32 ms mix in a quieter normal send. At H=128 the
+            // normal send has already covered the first 16 ms, so give
+            // it half as much weight. After 100 ms favor it unless it
+            // is nearly muted or louder than the temporary path.
             float weight = 1.f;
             if (remaining <= duration - attack) {
                 const float ratio = normal_energy / (residual_energy + 1.e-9f);
                 weight            = std::clamp(std::max(1.f - 4.f * ratio, ratio - .5f), 0.f, 1.f);
             }
             else if (remaining <= duration - span && normal_energy < residual_energy)
-                weight = .875f;
+                weight = H == 128 ? .9375f : .875f;
             blend(mic, err, out, begin, weight, stop);
             return true;
         }
