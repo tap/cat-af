@@ -478,8 +478,8 @@ def check_dynamic(hop, seed=6732):
     fixed = room(117, .92)
     other = room(489, -.58)
 
-    def shift(x):
-        return np.r_[fixed(x)[:change], other(x)[change:]]
+    def shift(x, start=change):
+        return np.r_[fixed(x)[:start], other(x)[start:]]
 
     shifted = shift(ref)
     voice = np.convolve(rng.normal(size=16000), np.hanning(17), "same")
@@ -538,15 +538,24 @@ def check_dynamic(hop, seed=6732):
             filtered = one_pole(source) if width == "one-pole" else np.convolve(source, np.hanning(width), "same")
             filtered *= np.linalg.norm(source) / np.linalg.norm(filtered)
             playback = filtered * modulation
-            echo = shift(playback)
-            samples = np.column_stack((playback, echo + noise))
-            scores = []
-            for mode in ("selective", "adaptive"):
-                y, stats = run(hop, samples, mode)
-                assert not stats[:4].any() and not stats[11], stats
-                scores.append(ratio(echo[q], y[q]))
-            assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, scores)
+
+            def check_move(start):
+                window = slice(start, start + len(voice))
+                echo = shift(playback, start)
+                samples = np.column_stack((playback, echo + noise))
+                scores = []
+                for mode in ("selective", "adaptive"):
+                    y, stats = run(hop, samples, mode)
+                    assert not stats[:4].any() and not stats[11], stats
+                    scores.append(ratio(echo[window], y[window]))
+                assert scores[1] > 30 and scores[1] >= scores[0] - .2, (seed, hop, width, start, scores)
+                return echo
+
+            echo = check_move(change)
             if width in (9, 17, 25) and seed == 6732:
+                # A hop straddling two rooms should not trigger a false
+                # voice hold. Keep the full far-only attenuation bounds.
+                check_move(change + 48)
                 # Rejecting every in-band peak also mutes an independent
                 # weak talker who starts exactly when the path changes.
                 weak = np.zeros(n)

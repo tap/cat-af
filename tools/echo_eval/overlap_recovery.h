@@ -24,12 +24,12 @@ namespace echo_eval {
         using filter  = std::array<float, taps>;
         using rows    = std::array<float, span / stride>;
         using history = std::array<float, History + 2 * H + 1>;
-        static_assert(span % H == 0 && span % stride == 0);
+        static_assert(span >= 2 * H && span % H == 0 && H % stride == 0);
         static_assert(History >= span + taps);
 
         samples     onset{};
         filter      impulse{};
-        std::size_t captured{}, old_delay{}, delay{}, remaining{};
+        std::size_t captured{}, skip{}, old_delay{}, delay{}, remaining{};
         float       mic_energy{}, residual_energy{}, mix{};
         float       prediction_power{}, innovation_power{}, correlation{};
         bool        armed{};
@@ -60,11 +60,12 @@ namespace echo_eval {
         // is W X' a. Normalize the quadratic cost mic' a by mean expected
         // echo power and measured mic energy to remove level dependence.
         float fit(const float* x, float loading) noexcept {
-            constexpr auto n = span / stride;
-            rows           r{}, direction{}, projected{};
-            float          trace = 0;
+            const auto n = (span - skip) / stride;
+            x += skip;
+            rows  r{}, direction{}, projected{};
+            float trace = 0;
             for (std::size_t i = 0; i < n; ++i) {
-                r[i] = direction[i] = onset[i * stride];
+                r[i] = direction[i] = onset[skip + i * stride];
                 const auto* b       = x + i * stride;
                 for (std::size_t j = 0; j < taps; ++j)
                     trace += b[j] * b[j] * prior[j];
@@ -111,14 +112,14 @@ namespace echo_eval {
             constexpr auto start = history{}.size() - span;
             constexpr auto last  = start - taps + lead;
             samples        high{};
-            for (std::size_t i = 1; i < span; ++i)
+            for (std::size_t i = skip + 1; i < span; ++i)
                 high[i] = onset[i] - .95f * onset[i - 1];
             const float                 power = dot(high.data(), high.data(), span);
             std::array<float, last + 1> scores{};
             for (std::size_t d = 0; d <= last; ++d) {
                 const auto* x = whitened.data() + start - d;
-                const float c = dot(x, high.data(), span);
-                scores[d]     = c * c / (dot(x, x, span) + .0001f);
+                const float c = dot(x + skip, high.data() + skip, span - skip);
+                scores[d]     = c * c / (dot(x + skip, x + skip, span - skip) + .0001f);
             }
             for (int i = 0; i < 3; ++i) {
                 const auto best = std::max_element(scores.begin(), scores.end());
@@ -153,7 +154,15 @@ namespace echo_eval {
             if (remaining || (!captured && !start))
                 return;
             if (!captured) {
-                old_delay        = anchor;
+                old_delay = anchor;
+                // A move can split a hop. Exclude the quiet prefix of
+                // the old residual from the lag search and both fits,
+                // or two successive rooms can look like a second voice.
+                const float floor = .04f * dot(error, error, H) / H;
+                skip              = 0;
+                while (skip < H && error[skip] * error[skip] < floor)
+                    ++skip;
+                skip             = (skip + stride - 1) / stride * stride;
                 prediction_power = innovation_power = correlation = 0;
             }
             // Even independent voices can briefly align at another lag.
