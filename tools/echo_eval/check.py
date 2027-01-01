@@ -379,6 +379,36 @@ def check_adaptive(hop, seed=971):
     print(f"adaptive, {hop} frames passed nonlinear, recovery and weak local speech checks at seed {seed}.")
 
 
+def check_shared_band(hop):
+    """A level change and speech in the playback band need not imply a new room."""
+    for width in (9, 17, 25):
+        rng = np.random.default_rng(5234)
+        count = 80000
+
+        def source(rms):
+            x = np.convolve(rng.normal(size=count), np.hanning(width), "same")
+            return x * rms / np.std(x)
+
+        render = source(.06)
+        local = source(.04)
+        local[:48000] = 0
+        render[48000:] *= .1
+        taps = rng.normal(size=640) * np.exp(-np.arange(640) / 128)
+        taps[0] = np.linalg.norm(taps) * .8
+        echo = np.convolve(render, np.r_[np.zeros(160), taps])[:count] * .46 / np.linalg.norm(taps)
+        mic = echo + local + rng.normal(0, .0004, count)
+        y, stats = run(hop, np.column_stack((render, mic)), "adaptive")
+        assert not stats[:4].any() and not stats[11], stats
+        for start in range(48000, count, 4000):
+            q = slice(start, start + 4000)
+            sources = np.column_stack((local[q], echo[q]))
+            gain, leak = np.linalg.lstsq(sources, y[q], rcond=None)[0]
+            error = np.linalg.norm(local[q] - y[q])
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, width, start, gain)
+            assert abs(leak) < .1 and error < .1 * np.linalg.norm(local[q]), (hop, width, start, leak, error)
+    print(f"adaptive, {hop} frames passed simultaneous playback fade and low-band speech.")
+
+
 def check_dynamic(hop, seed=6732):
     """Test detector memory and an independent quiet onset exactly at a delay jump."""
     rng = np.random.default_rng(seed)
@@ -552,6 +582,7 @@ if __name__ == "__main__":
             check_adaptive(size, 971 + offset)
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
+        check_shared_band(size)
         # Cuts through ongoing echo and a late mute during established speech.
         for seed in (1375, 1475):
             check_adaptive(size, seed)

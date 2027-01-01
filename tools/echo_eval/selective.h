@@ -441,9 +441,11 @@ namespace echo_eval {
                 return true;
             if (distinct && leading > 1.7e-6f)
                 return rise;
-            // A short accidental peak just after a cut can mimic a
-            // rise in power. Require a better fit for a level-only cue.
-            return rise && confidence > .4f && leading > std::max(std::min(1.5f * mic_floor, 2.5e-5f), .035f * arrived);
+            // A short accidental peak just after a cut can mimic a rise.
+            // With a marginal lag, require at least 4 ms of lead and
+            // a doubling of power. Clipping can weaken a true return.
+            const bool supported = confidence > .4f || (before >= 64 && arrived > 2.f * leading);
+            return rise && supported && leading > std::max(std::min(1.5f * mic_floor, 2.5e-5f), .035f * arrived);
         }
 
         // A pause in a partly learned room can leave a quiet local onset
@@ -844,13 +846,13 @@ namespace echo_eval {
                 // energy. Account for that floor only without local cues.
                 if (!voice && local == 0 && echo_hold && confidence > .45f && e.similarity > .75f)
                     ambient = H * .0625f * std::min(mic_floor, 1.e-5f);
-                // A shifted narrowband echo can briefly look like a
-                // local source while the lag tracker catches up. Only
-                // intervene when the previous estimate is now subtracting
-                // too much and the residual occupies the render band.
+                // A shifted narrowband echo can briefly look like local
+                // speech. Only override when subtraction makes it worse.
+                // Check against both powers so a tiny estimate during
+                // strong local speech cannot satisfy the test by itself.
                 overpredicting = !voice && !moving && anchored >= lock_time && e.low_render > .5f
-                                 && e.residual_low > .45f && e.ratio > .5f && e.related > .6f
-                                 && estimate_error < -.25f * estimate_power;
+                                 && e.residual_low > .45f && e.ratio > 1.f && e.related > .6f && confidence > .20f
+                                 && estimate_error < -.25f * std::max(error_power, estimate_power);
             }
             for (std::size_t k = 0; k <= H; ++k) {
                 const auto  d = input[k], r = residual[k], x = reference[k];

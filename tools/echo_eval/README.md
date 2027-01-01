@@ -102,7 +102,7 @@ The 256-sample candidate closes most of the long-path gap and improves initial r
 
 Estimate noise from full microphone power over the first 4 ms. Track decreases immediately. Before playback, let the estimate rise quickly or restart after digital silence. If the capture gate opens with playback, initialize from the first 4 ms of the new signal. Limit the rise once echo is possible. On aligned echo without local cues, include the measured noise floor in the suppression of weakly excited bins.
 
-The dominant reflection can follow a weaker direct arrival. Search the microphone samples before the dominant peak for an earlier signed match to the render. Shorten the possible speech interval at a match explaining over 60% of the energy across at least 16 samples. Keep 128 ms of hop energies for late alignment. With a measured noise floor before playback, a leading voice must rise above that floor. With unknown playback history, a level-only cue needs both a rise at the return and lag confidence above 0.4. A strong independent spectrum can override the rise test.
+The dominant reflection can follow a weaker direct arrival. Search the microphone samples before the dominant peak for an earlier signed match to the render. Shorten the possible speech interval at a match explaining over 60% of the energy across at least 16 samples. Keep 128 ms of hop energies for late alignment. With a measured noise floor before playback, a leading voice must rise above that floor. With unknown playback history, a level-only cue needs a rise at the return. At lag confidence of 0.3–0.4, require at least 4 ms of lead and a doubling of power. A strong independent spectrum can override the rise test.
 
 A quiet fricative can qualify through negative correlation at lags 2–4 over at least 64 samples. Lag one alone can indicate differenced noise. Reject a narrow resonance when the best fit of the two neighboring samples’ sum to the center sample leaves at most 1/16 of the center signal’s power. A very narrow fricative can still resemble a tone. The detector can also confuse a cut in ongoing playback with a local onset.
 
@@ -129,6 +129,8 @@ The original 13 draws (971–983, 6732–6744 and 451–463) and the next 12 rep
 | Diffuse room and playback pause | 451–475 | Higher noise levels at 451. |
 
 After three seconds of learning in an unchanged room, add an independent source with the render’s spectrum at 0.7, 1 and 1.4 times echo RMS. Require signed gain within ±3 dB and absolute echo coefficient below 0.1 in **each** of eight consecutive 250 ms windows. A correlation spike during sustained double talk cannot start recovery by itself when the previous fit was already poor and the local detector is active.
+
+The shared-band test drops the playback level by 20 dB when a local source starts in the same band. Use 9-, 17- and 25-sample Hann filters on both sources. Require the same per-window gain and leakage limits plus waveform SNR above 20 dB. A small echo estimate can have a large relative error during local speech. Before overriding voice protection, require that subtraction increased energy, the lag still has support and negative correlation is large relative to both estimate and residual powers.
 
 For the low-pass test, apply a 9- or 17-sample Hann filter before level modulation and restore the original RMS. Also exercise a 25-sample Hann filter and a one-pole filter with coefficient 0.9. Reuse the room responses and noise. In the second after the move require over 30 dB attenuation and no more than 0.2 dB loss against `selective`.
 
