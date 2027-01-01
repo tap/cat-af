@@ -159,7 +159,16 @@ def check_selective(hop, mode):
     print(f"{mode}, {hop} frames passed the reflection, path change and double-talk checks.")
 
 
-def check_startup(hop, render, linear, noise, switch, seed):
+def one_pole(x):
+    filtered = np.empty_like(x)
+    state = 0.
+    for i, v in enumerate(x):
+        state = .9 * state + v
+        filtered[i] = state
+    return filtered
+
+
+def check_startup(hop, render, linear, noise, switch, seed, taps):
     def reduction(target, residual):
         return 20 * np.log10(np.linalg.norm(target) / max(np.linalg.norm(residual), 1e-12))
 
@@ -185,11 +194,28 @@ def check_startup(hop, render, linear, noise, switch, seed):
     if seed != 971:
         return
 
+    # The first arrival can be much weaker than a later reflection.
+    # Use the same room tail and the same microphone noise on each run.
+    norm = np.linalg.norm(taps)
+    for gap, fraction in ((48, .3), (96, .15), (96, .3), (96, .5)):
+        path = taps.copy()
+        path[:gap] = 0
+        path[0], path[gap] = fraction * norm, .9 * norm
+        echo = np.convolve(render[:20000], np.r_[np.zeros(153), path])[:20000] * .46 / np.linalg.norm(path)
+        for prefix in (0, 4096):
+            ref = np.r_[np.zeros(prefix), render[:20000]]
+            mic = np.r_[np.zeros(prefix), echo] + noise[:len(ref)]
+            y, stats = run(hop, np.column_stack((ref, mic)), "adaptive")
+            assert not stats[:4].any() and not stats[11], stats
+            loss = reduction(echo[:16000], y[prefix:prefix + 16000])
+            assert loss > 30, (hop, gap, fraction, prefix, loss)
+    print(f"adaptive, {hop} frames passed weaker direct arrival checks.")
+
     def backgrounds(length, rms, prefix):
         white = noise[:length] * (rms / .0004)
         yield "white", white
         if prefix:
-            for muted in (256, 2048):
+            for muted in (256, 2048, prefix):
                 gated = white.copy()
                 gated[:muted] = 0
                 yield f"muted {muted}", gated
@@ -197,12 +223,14 @@ def check_startup(hop, render, linear, noise, switch, seed):
         # Keep the same draw. First differences have much lower power
         # than the microphone in both of these room noise models.
         smooth = np.convolve(white, [.25, .5, .25], "same")
-        pole = np.empty_like(white)
-        state = 0.
-        for i, v in enumerate(white):
-            state = .9 * state + v
-            pole[i] = state
-        for kind, shaped in (("smoothed", smooth), ("one-pole", pole)):
+        shapes = [("smoothed", smooth), ("one-pole", one_pole(white))]
+        if not prefix:
+            # Both have negative short-lag correlation, like the quiet
+            # speech probe below. Neither should open the whole send.
+            band = np.hanning(33) * np.cos(2 * np.pi * 3000 * np.arange(33) / 16000)
+            shapes.extend([("difference", np.r_[0., np.diff(white)]),
+                           ("band", np.convolve(white, band, "same"))])
+        for kind, shaped in shapes:
             yield kind, shaped * (rms / np.sqrt(np.mean(shaped**2)))
 
     # Keep the same first-second attenuation requirement at every level.
@@ -245,8 +273,11 @@ def check_adaptive(hop, seed=971):
     render = np.convolve(rng.uniform(-.21, .21, count), smooth, "same")
     voice = np.convolve(rng.uniform(-1, 1, count), smooth, "same")
 
-    def room(source):
-        taps = rng.normal(size=560) * np.exp(-np.arange(560) / 110)
+    def impulse():
+        return rng.normal(size=560) * np.exp(-np.arange(560) / 110)
+
+    def room(source, taps):
+        taps = taps.copy()
         taps[0] = .9 * np.linalg.norm(taps)
         echo = np.convolve(source, np.r_[np.zeros(153), taps])[:count]
         return echo * .46 / np.linalg.norm(taps)
@@ -260,14 +291,41 @@ def check_adaptive(hop, seed=971):
         return 20 * np.log10(np.linalg.norm(target) / max(np.linalg.norm(residual), 1e-12))
 
     # The simulated nonlinearities differ from every candidate transfer curve.
-    linear = room(render)
-    soft = room(.14 * np.tanh(render / .14))
-    clipped = room(np.clip(render, -.067, .067))
+    taps = impulse()
+    linear = room(render, taps)
+    soft = room(.14 * np.tanh(render / .14), impulse())
+    clipped = room(np.clip(render, -.067, .067), impulse())
     moved = linear.copy()
-    moved[switch:] = room(render)[switch:]
+    moved[switch:] = room(render, impulse())[switch:]
     noise = rng.normal(0, .0004, count)
-    if 971 <= seed <= 983:
-        check_startup(hop, render, linear, noise, switch, seed)
+    if 971 <= seed <= 995 or seed in (1375, 1475):
+        check_startup(hop, render, linear, noise, switch, seed, taps)
+
+    # With amplifier gain the microphone can stay louder than a quiet
+    # reference forever. Check the latch as well as the actual send.
+    if 971 <= seed <= 973:
+        for scale in (.45, .6, .9):
+            echo = scale * linear
+            samples = np.column_stack((.1 * render, echo + noise))
+            y, stats = run(hop, samples, "adaptive")
+            assert not stats[:4].any() and not stats[11] and stats[8], (seed, hop, scale, stats)
+            attenuation = reduction(echo[-16000:], y[-16000:])
+            assert attenuation > 25, (seed, hop, scale, attenuation)
+            if scale >= .6:
+                assert attenuation > 30, (seed, hop, scale, attenuation)
+
+        # Do not buy convergence by muting a louder local talker.
+        echo = .6 * linear
+        near = np.zeros(count)
+        near[:16000] = .03 * voice[:16000] / np.std(voice[:16000])
+        y, stats = run(hop, np.column_stack((.1 * render, echo + noise + near)), "adaptive")
+        assert not stats[:4].any() and not stats[11] and stats[8], stats
+        for stop in (1600, 16000):
+            sources = np.column_stack((near[:stop], echo[:stop]))
+            gain = np.linalg.lstsq(sources, y[:stop], rcond=None)[0][0]
+            assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, stop, gain)
+        assert reduction(echo[-16000:], y[-16000:]) > 30, (seed, hop)
+        print(f"adaptive, {hop} frames passed quiet playback with path gain at seed {seed}.")
 
     for kind, echo in (("linear", linear), ("soft", soft), ("clip", clipped), ("moved", moved)):
         mic = echo + noise
@@ -405,9 +463,12 @@ def check_dynamic(hop, seed=6732):
 
     # The broadband recovery path can hide a false voice hold during
     # ordinary displacement. Keep noise, room taps and modulation fixed.
-    if 6732 <= seed <= 6744:
-        for width in (9, 17):
-            filtered = np.convolve(source, np.hanning(width), "same")
+    if 6732 <= seed <= 6756:
+        filters = [9, 17]
+        if seed in (6732, 6748, 6756):
+            filters.extend([25, "one-pole"])
+        for width in filters:
+            filtered = one_pole(source) if width == "one-pole" else np.convolve(source, np.hanning(width), "same")
             filtered *= np.linalg.norm(source) / np.linalg.norm(filtered)
             playback = filtered * modulation
             echo = shift(playback)
@@ -491,6 +552,9 @@ if __name__ == "__main__":
             check_adaptive(size, 971 + offset)
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
+        # Cuts through ongoing echo and a late mute during established speech.
+        for seed in (1375, 1475):
+            check_adaptive(size, seed)
         # A quiet, low-frequency onset can have enough energy in the
         # speech band while falling below a wideband level threshold.
         for seed in (6936, 7033):

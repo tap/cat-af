@@ -257,7 +257,10 @@ namespace echo_eval {
             const float delta   = estimate_error / std::sqrt(error_power * estimate_power + 1e-13f);
             const bool  matches = e.ratio > .28f && e.related > .65f && e.similarity > .74f && confidence > .39f
                                  && e.excess < .04f && e.mic > H * H * 1.e-5f;
-            recovery = matches && std::abs(delta) > .22f ? 4800 : tick(recovery);
+            // During sustained double talk a single correlation spike
+            // should not switch off an established local voice.
+            const bool recover = !Adaptive || fitted || !near_hold || !learned;
+            recovery           = matches && recover && std::abs(delta) > .22f ? 4800 : tick(recovery);
             // A stale estimate subtracts energy that is no longer there.
             // Require anti-correlation and a disrupted upper band. Local
             // low-frequency energy alone should not start reacquisition.
@@ -322,7 +325,12 @@ namespace echo_eval {
                     sum += square(mic[i]);
                 startup_energy[since_render / H - 1] = sum;
             }
-            const std::size_t span  = mic_floor > 0 ? H : 64;
+            // A gated capture may start on the first render hop. A
+            // preceding run of all-zero samples gave no noise estimate.
+            const bool opening = since_render == H && observed_silence && mic_floor <= 1.e-12f;
+            if (opening)
+                observed_silence = false;
+            const std::size_t span  = mic_floor > 0 && !opening ? H : 64;
             float             total = 0;
             for (std::size_t i = H; i < H + span; ++i)
                 total += square(mic[i]);
@@ -330,7 +338,7 @@ namespace echo_eval {
             // Let ambient noise replace digital silence during quiet
             // playback. Once playback starts, the next nonzero microphone
             // frame may already be echo.
-            const bool  initialize = !mic_floor || (render_quiet && mic_floor <= 1.e-12f);
+            const bool  initialize = !mic_floor || opening || (render_quiet && mic_floor <= 1.e-12f);
             const float rise       = render_quiet && !since_render ? 1.25f : 1.003f;
             mic_floor              = initialize ? observed : std::min(observed, mic_floor * rise);
         }
@@ -340,10 +348,21 @@ namespace echo_eval {
         bool oscillating_lead(std::size_t first, std::size_t end) const noexcept {
             if (first + 64 > end)
                 return false;
-            float sum = 0;
-            for (std::size_t i = first; i < end; ++i)
+            // A differenced noise source is anticorrelated at lag one.
+            // A single narrow tone also satisfies x[n-1] + x[n+1] =
+            // 2 cos(w) x[n]. Reject a well explained single resonance
+            // before treating a few cycles as evidence of a fricative.
+            float sum = 0, adjacent = 0, dot_sum = 0;
+            for (std::size_t i = first + 1; i + 1 < end; ++i) {
+                const float pair = mic[i - 1] + mic[i + 1];
                 sum += square(mic[i]);
-            for (std::size_t d = 1; d <= 4; ++d) {
+                adjacent += square(pair);
+                dot_sum += pair * mic[i];
+            }
+            if (adjacent * sum - square(dot_sum) <= .0625f * square(sum))
+                return false;
+            sum += square(mic[first]) + square(mic[end - 1]);
+            for (std::size_t d = 2; d <= 4; ++d) {
                 float dot = 0;
                 for (std::size_t i = first + d; i < end; ++i)
                     dot += mic[i] * mic[i - d];
@@ -351,6 +370,28 @@ namespace echo_eval {
                     return true;
             }
             return false;
+        }
+
+        // The largest correlation peak may be a late reflection.
+        // Search the lead alone so a large later peak cannot hide a
+        // weaker direct arrival. Require a coherent signed reflection
+        // over at least 16 samples before shortening the lead.
+        std::size_t first_arrival(std::size_t end) const noexcept {
+            for (std::size_t d = 0; d + 32 <= lag; ++d) {
+                const auto start = std::max(N + d, since_render) - since_render;
+                if (start + 16 > end)
+                    break;
+                const auto* x   = render.data() + history + 1 - d;
+                float       dot = 0, ref = 0, power = 0;
+                for (auto i = start; i < end; ++i) {
+                    dot += x[i] * mic[i];
+                    ref += square(x[i]);
+                    power += square(mic[i]);
+                }
+                if (square(dot) > .6f * ref * power && ref > 1.e-8f)
+                    return d;
+            }
+            return lag;
         }
 
         // Only trust a leading voice on its own if we observed silent
@@ -361,10 +402,15 @@ namespace echo_eval {
         bool voice_at_return(const evidence& e) const noexcept {
             if (!since_render || since_render > history || lag <= 32 || confidence <= .30f)
                 return false;
+            if (since_render < lag + 32 || since_render > lag + N)
+                return false;
+            const auto  first   = since_render < N ? N - since_render : 0;
+            const auto  peak    = N + lag - since_render;
+            const auto  arrival = peak >= 32 ? first_arrival(peak - 16) : lag;
             float       leading = 0, arrived = 0;
             std::size_t before = 0, after = 0;
             for (std::size_t i = 0; i < N; ++i) {
-                if (since_render + i >= N && since_render + i + 16 < N + lag) {
+                if (since_render + i >= N && since_render + i + 16 < N + arrival) {
                     leading += square(mic[i]);
                     ++before;
                 }
@@ -373,10 +419,9 @@ namespace echo_eval {
                     ++after;
                 }
             }
-            const auto first    = since_render < N ? N - since_render : 0;
             const bool distinct = oscillating_lead(first, first + before);
-            if (before < 16 && since_render <= lag + N) {
-                for (std::size_t i = 0; (i + 1) * H + 16 <= lag && (i + 1) * H + N <= since_render; ++i) {
+            if (before < 16) {
+                for (std::size_t i = 0; (i + 1) * H + 16 <= arrival && (i + 1) * H + N <= since_render; ++i) {
                     leading += startup_energy[i];
                     before += H;
                 }
@@ -396,7 +441,9 @@ namespace echo_eval {
                 return true;
             if (distinct && leading > 1.7e-6f)
                 return rise;
-            return rise && leading > std::max(std::min(1.5f * mic_floor, 2.5e-5f), .035f * arrived);
+            // A short accidental peak just after a cut can mimic a
+            // rise in power. Require a better fit for a level-only cue.
+            return rise && confidence > .4f && leading > std::max(std::min(1.5f * mic_floor, 2.5e-5f), .035f * arrived);
         }
 
         // A pause in a partly learned room can leave a quiet local onset
@@ -616,8 +663,12 @@ namespace echo_eval {
             // envelope or an unusually strong independent residual peak.
             const bool distinct = e.excess > (H == 128 ? .012f : .035f) && (e.related < .8f || e.similarity < .8f);
             const bool peak     = (e.peak > 2.f && e.excess > .005f) || (e.peak > 6.f && e.similarity < .78f);
+            // A narrow render can leave a large peak in the same
+            // band when its delay changes. Require independent power.
+            const bool shared_band = e.low_render > .5f && e.residual_low > .5f;
+            const bool independent = !shared_band || std::abs(e.residual_low - e.low_render) > .15f;
             if ((moving || support) && e.mic > H * H * 4.e-6f && e.ratio > .10f
-                && (distinct || peak || e.excess > .08f))
+                && ((!shared_band && (distinct || peak)) || (independent && e.excess > .08f)))
                 change_voice = 4000;
         }
 
@@ -778,13 +829,29 @@ namespace echo_eval {
             // worse. Bootstrap with a bounded, signed single-reflection fit.
             // With early voice evidence, use a partial prediction as soon
             // as it reduces error, before the tighter convergence test.
-            const bool      stale       = moving || (low_hold && e.ratio > 1.1f);
-            const float     early       = (voice || stale) ? unit((.96f - e.ratio) * 2.f) : 0.f;
-            const float     use_model   = learned && !stale ? unit((2.f - e.ratio) * 2.f) : early;
-            const float     direct_gain = unit((confidence - .23f) * 6.f) * path;
-            const float     budget      = std::min(leakage, .05f);
-            const float     near        = unit((e.excess - .06f) * 4.f);
-            constexpr float noise       = H * 4.e-7f;
+            const bool      stale          = moving || (low_hold && e.ratio > 1.1f);
+            const float     early          = (voice || stale) ? unit((.96f - e.ratio) * 2.f) : 0.f;
+            const float     use_model      = learned && !stale ? unit((2.f - e.ratio) * 2.f) : early;
+            const float     direct_gain    = unit((confidence - .23f) * 6.f) * path;
+            const float     budget         = std::min(leakage, .05f);
+            const float     near           = unit((e.excess - .06f) * 4.f);
+            constexpr float noise          = H * 4.e-7f;
+            float           ambient        = 0;
+            bool            overpredicting = false;
+            if constexpr (Adaptive) {
+                // Even a confident echo-only frame can contain steady
+                // high-frequency noise where the render has little
+                // energy. Account for that floor only without local cues.
+                if (!voice && local == 0 && echo_hold && confidence > .45f && e.similarity > .75f)
+                    ambient = H * .0625f * std::min(mic_floor, 1.e-5f);
+                // A shifted narrowband echo can briefly look like a
+                // local source while the lag tracker catches up. Only
+                // intervene when the previous estimate is now subtracting
+                // too much and the residual occupies the render band.
+                overpredicting = !voice && !moving && anchored >= lock_time && e.low_render > .5f
+                                 && e.residual_low > .45f && e.ratio > .5f && e.related > .6f
+                                 && estimate_error < -.25f * estimate_power;
+            }
             for (std::size_t k = 0; k <= H; ++k) {
                 const auto  d = input[k], r = residual[k], x = reference[k];
                 const float blend = unit((power(d) / (square(direct_gain) * power(x) + 1e-9f) - .25f) * 2.f);
@@ -799,7 +866,7 @@ namespace echo_eval {
                         subtract_echo(k, re, im);
                 }
                 const float candidate = re * re + im * im;
-                const float floor     = std::max(.007f, std::sqrt(noise / (noise + .6f * envelope[k])));
+                const float floor     = std::max(.007f, std::sqrt(noise / (noise + ambient + .6f * envelope[k])));
                 const float mask =
                     (candidate + noise) / (candidate + noise + 2.f * budget * envelope[k] * (1.f - near));
                 // During voice acquisition, allow a little more attenuation
@@ -817,8 +884,17 @@ namespace echo_eval {
                 if (voice && learned)
                     retain = std::max(.95f, retain);
                 float gain = 1.f - echo * (1.f - std::max(floor, local * retain));
-                if constexpr (Adaptive)
+                if constexpr (Adaptive) {
+                    if (overpredicting)
+                        gain = floor;
                     gain = recovery_gain(e, k, gain, candidate, floor, onset);
+                    // A temporary filter can win over the whole frame
+                    // while adding energy in poorly excited bins. Do
+                    // not amplify them during echo-only reacquisition.
+                    if ((moving || support || overpredicting) && e.low_render > .5f && !change_voice && !voice
+                        && onset == 0 && candidate > power(d))
+                        gain *= std::sqrt(power(d) / candidate);
+                }
                 input[k] = {re * gain, im * gain};
             }
             return (local > .5f || echo < .5f) && e.mic > H * H * 1.e-6f;
@@ -909,6 +985,14 @@ namespace echo_eval {
 
         bool relocating() const noexcept {
             return moving != 0;
+        }
+
+        // A smoothed lag can outlive the playback that established it.
+        // Require a matching sign and a substantial correlation on the
+        // latest frame as well before learning an amplified quiet echo.
+        bool echo_aligned() const noexcept {
+            const auto k = history - lag;
+            return confidence > .4f && cross[k] * path > 0 && square(cross[k]) > .16f * energy[k] * frame_power;
         }
 
         bool trained() const noexcept {

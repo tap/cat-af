@@ -63,6 +63,8 @@ namespace echo_eval {
         std::array<float, history + H> render{};
         float                          previous_mix{}, pending_mix{}, previous_release{}, pending_release{};
         std::size_t                    active_frames{}, release_hold{}, local_hold{};
+        static constexpr std::size_t   confirm_quiet = 512; // 32 ms at 16 kHz
+        std::size_t                    quiet_frames{};
         events                         stats{};
 
         static bool valid(float x) noexcept {
@@ -79,6 +81,7 @@ namespace echo_eval {
             else
                 suppressor.reset(ss);
             render.fill(0);
+            quiet_frames  = 0;
             local_hold    = 0;
             active_frames = 0;
             previous_mix = pending_mix = previous_release = pending_release = 0;
@@ -127,22 +130,28 @@ namespace echo_eval {
             return filter;
         }
 
-        // Seed the filter on its first hop. While acquiring or relearning,
-        // avoid fitting a much louder microphone to a quiet reference.
-        // Keep learning quiet echoes when both channels are quiet, unless
-        // a confirmed move makes the old filter unreliable. The frozen
-        // design still predicts and advances the render history.
+        bool quiet_reference(const std::array<float, 2 * H>& in) const noexcept {
+            float ref = 0, mic = 0;
+            for (std::size_t i = 0; i < H; ++i) {
+                ref += in[2 * i] * in[2 * i];
+                mic += in[2 * i + 1] * in[2 * i + 1];
+            }
+            return ref < H * 1.e-4f && (mic > H * 1.e-4f || selector.relocating()) && mic > 4.f * ref;
+        }
+
+        // Seed the first hop. A loud mic during quiet playback may
+        // be local speech, but an amplified echo can also maintain
+        // this ratio indefinitely. Only use lag evidence gathered
+        // during quiet playback. Keep the latched move guard intact.
         const C& adaptation(const C& design, const typename C::state& state,
                             const std::array<float, 2 * H>& in) const noexcept {
             if constexpr (Adaptive) {
-                if (state.hops == 0 || (state.counters[0].latched && !selector.relocating()))
+                const bool latched = state.counters[0].latched;
+                if (state.hops == 0 || (latched && !selector.relocating()))
                     return design;
-                float render = 0, mic = 0;
-                for (std::size_t i = 0; i < H; ++i) {
-                    render += in[2 * i] * in[2 * i];
-                    mic += in[2 * i + 1] * in[2 * i + 1];
-                }
-                if (render < H * 1.e-4f && (mic > H * 1.e-4f || selector.relocating()) && mic > 4.f * render) {
+                if (!latched && quiet_frames >= confirm_quiet && selector.echo_aligned())
+                    return design;
+                if (quiet_reference(in)) {
                     static const C frozen = *C::from_spec(spec.with_adapt(false));
                     return frozen;
                 }
@@ -183,7 +192,10 @@ namespace echo_eval {
 
         bool predict(const std::array<float, H * 2>& in) noexcept {
             if constexpr (Adaptive) {
-                auto check = [this](const C& design, typename C::state& state, const auto& ref, auto& out) {
+                // Count time once per input hop, independently of how
+                // many shaped paths and replacement filters run.
+                quiet_frames = quiet_reference(in) ? std::min(confirm_quiet, quiet_frames + H) : 0;
+                auto check   = [this](const C& design, typename C::state& state, const auto& ref, auto& out) {
                     return checked_prediction(design, state, ref, out);
                 };
                 return model.predict(filter, predictor(), in, stages, check, selector);
