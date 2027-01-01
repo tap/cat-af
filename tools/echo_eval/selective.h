@@ -53,8 +53,8 @@ namespace echo_eval {
         bool                           observed_silence{}, render_quiet{};
 
         std::size_t anchor{}, moving{}, change_voice{}, change_pending{}, low_hold{};
-        std::size_t anchored{}, pending{}, support{};
-        bool        inverted{};
+        std::size_t anchored{}, pending{}, support{}, peak_hold{};
+        bool        inverted{}, previous_peak{};
         std::array<catenae::complex<float>, Adaptive ? H + 1 : 0> echo_cross{};
         std::array<float, Adaptive ? H + 1 : 0>                   history_power{};
 
@@ -668,8 +668,14 @@ namespace echo_eval {
             // With colored playback, a decorrelated frame alone is
             // common after a move. Require excess above the reference
             // envelope or an unusually strong independent residual peak.
-            const bool distinct = e.excess > (H == 128 ? .012f : .035f) && (e.related < .8f || e.similarity < .8f);
-            const bool peak     = (e.peak > 2.f && e.excess > .005f) || (e.peak > 6.f && e.similarity < .78f);
+            const bool distinct    = e.excess > (H == 128 ? .012f : .035f) && (e.related < .8f || e.similarity < .8f);
+            const bool excess_peak = e.peak > 2.f && e.excess > .005f;
+            const bool peak        = excess_peak || (e.peak > 6.f && e.similarity < .78f);
+            // Speech can start before the new lag is confirmed. Two
+            // consecutive peaks with independent energy preserve the
+            // normal speech gain for 64 ms. Still cap amplified bins.
+            peak_hold     = excess_peak && previous_peak ? 1024 : tick(peak_hold);
+            previous_peak = excess_peak;
             // A single narrowband echo peak during displacement can
             // masquerade as speech. Confirm ambiguous peaks with a
             // second cue within 64 ms before starting the longer hold.
@@ -899,7 +905,7 @@ namespace echo_eval {
                     retain = std::max(.95f, retain);
                 float gain = 1.f - echo * (1.f - std::max(floor, local * retain));
                 if constexpr (Adaptive) {
-                    if (overpredicting)
+                    if (overpredicting && !peak_hold)
                         gain = floor;
                     gain = recovery_gain(e, k, gain, candidate, floor, onset);
                     // A temporary filter can win over the whole frame
@@ -1017,8 +1023,8 @@ namespace echo_eval {
             // Spectra and scratch arrays are completely overwritten each hop.
             change   = {};
             paused   = 0;
-            inverted = false;
-            anchored = pending = support = 0;
+            inverted = previous_peak = false;
+            anchored = pending = support = peak_hold = 0;
             anchor = moving = change_voice = change_pending = low_hold = 0;
             if constexpr (Adaptive)
                 short_path.age = short_path.hold = 0;
