@@ -484,6 +484,14 @@ def check_dynamic(hop, seed=6732):
                 assert abs(leak) < .3 and snr > -2, (seed, hop, window, leak, snr)
         return local
 
+    def check_restart(playback, mic, fault, channel):
+        z = np.column_stack((playback, mic)).astype("<f4")
+        z[fault, channel] = np.nan
+        y, stats = run(hop, z, "adaptive")
+        assert stats[0] == 1 and stats[3] == 2, stats
+        clean, _ = run(hop, z[fault + hop:], "adaptive")
+        np.testing.assert_array_equal(y[fault + hop:], clean)
+
     for scenario, echo in [("dynamic", dynamic), ("peak", limited), ("shift", shifted), ("both", moved)]:
         y = send(echo + noise)
         for window in (q, slice(-16000, None)):
@@ -517,14 +525,28 @@ def check_dynamic(hop, seed=6732):
                 weak[q] = .5 * talker * np.std(echo[q]) / np.std(talker)
                 y, stats = run(hop, np.column_stack((playback, echo + noise + weak)), "adaptive")
                 assert not stats[:4].any() and not stats[11], stats
-                # Score the first 100 ms independently. The rest of the
+                # Score the first 50 and 100 ms separately. The rest of the
                 # utterance can hide a completely suppressed first syllable.
-                for window in (slice(change, change + 1600), q):
+                for window in (slice(change, change + 800), slice(change, change + 1600), q):
                     sources = np.column_stack((weak[window], echo[window]))
                     gain, leak = np.linalg.lstsq(sources, y[window], rcond=None)[0]
                     snr = ratio(weak[window], y[window] - weak[window])
                     assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (seed, hop, width, window, gain)
                     assert abs(leak) < .3 and snr > -2, (seed, hop, width, window, leak, snr)
+
+                if width in (9, 17):
+                    # These two render bands are normally suppressed again
+                    # immediately after speech. Do not leave the send open.
+                    tail = slice(q.stop, q.stop + 1600)
+                    loss = ratio(echo[tail], y[tail])
+                    assert loss > 30, (seed, hop, width, tail, loss)
+                if width == 17:
+                    # Interrupt the fit once while collecting the onset and
+                    # once during subtraction. Neither state may survive.
+                    for fault in (change + hop, change + 2048):
+                        check_restart(playback, echo + noise + weak, fault, 0)
+        if seed == 6732:
+            print(f"adaptive, {hop} frames passed low-pass room changes with weak speech at seed {seed}.")
 
     # Leave time for the recovery mask to engage before a new talker
     # enters. Use the same gain, leakage and SNR bounds at both onsets.
@@ -534,22 +556,10 @@ def check_dynamic(hop, seed=6732):
         print(f"adaptive, {hop} frames passed delayed speech during compressed recovery at seed {seed}.")
 
     # A rejected hop must also clear the running compressor envelopes.
-    z = np.column_stack((ref, dynamic + noise)).astype("<f4")
-    z[change, 1] = np.nan
-    y, stats = run(hop, z, "adaptive")
-    assert stats[0] == 1 and stats[3] == 2, stats
-    clean, _ = run(hop, z[change + hop:], "adaptive")
-    np.testing.assert_array_equal(y[change + hop:], clean)
-
+    check_restart(ref, dynamic + noise, change, 1)
     # Interrupt recovery with a bad render. Neither the temporary path nor
     # its overlapping residual may survive the coordinated reset.
-    fault = change + 2048
-    z = np.column_stack((ref, moved + noise + local)).astype("<f4")
-    z[fault, 0] = np.nan
-    y, stats = run(hop, z, "adaptive")
-    assert stats[0] == 1 and stats[3] == 2, stats
-    clean, _ = run(hop, z[fault + hop:], "adaptive")
-    np.testing.assert_array_equal(y[fault + hop:], clean)
+    check_restart(ref, moved + noise + local, change + 2048, 0)
     print(f"adaptive, {hop} frames passed compression and simultaneous room and voice changes at seed {seed}.")
 
 

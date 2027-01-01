@@ -13,6 +13,7 @@
 #include <type_traits>
 
 #include "catenae/fft.h"
+#include "overlap_recovery.h"
 
 namespace echo_eval {
 
@@ -68,7 +69,8 @@ namespace echo_eval {
             std::size_t                  delay{}, age{}, hold{};
         };
         struct unused {};
-        std::conditional_t<Adaptive, early_path, unused> short_path{};
+        std::conditional_t<Adaptive, overlap_recovery<H, history>, unused> weak_speech{};
+        std::conditional_t<Adaptive, early_path, unused>                   short_path{};
 
         // Broadband excitation resolves a new path faster than voiced
         // playback. Keep this provisional state separate from promotion.
@@ -871,6 +873,9 @@ namespace echo_eval {
                 overpredicting = !voice && !moving && anchored >= lock_time && e.low_render > .5f
                                  && e.residual_low > .45f && e.ratio > 1.f && e.related > .6f && confidence > .20f
                                  && estimate_error < -.25f * std::max(error_power, estimate_power);
+                const bool lost = !moving && anchored >= lock_time && !change.remaining && e.low_render > .5f
+                                  && e.residual_low > .45f && e.ratio > .30f && e.related > .5f;
+                weak_speech.observe(e.ratio < .12f && reliable >= 5400, lost, anchor, render, whitened, mic.data() + H);
             }
             for (std::size_t k = 0; k <= H; ++k) {
                 const auto  d = input[k], r = residual[k], x = reference[k];
@@ -1026,8 +1031,10 @@ namespace echo_eval {
             inverted = previous_peak = false;
             anchored = pending = support = peak_hold = 0;
             anchor = moving = change_voice = change_pending = low_hold = 0;
-            if constexpr (Adaptive)
+            if constexpr (Adaptive) {
                 short_path.age = short_path.hold = 0;
+                weak_speech.reset();
+            }
             noise_supported  = 0;
             observed_silence = render_quiet = false;
             recent_mic = mic_floor = render_peak = 0;
@@ -1079,8 +1086,10 @@ namespace echo_eval {
             analyze(render.data() + history + 1 - lag, reference);
             analyze(mic.data(), input);
             analyze(error.data(), residual);
-            const bool local = suppress();
+            bool local = suppress();
             synthesize(out);
+            if constexpr (Adaptive)
+                local = weak_speech.send(render, mic.data(), out) || local;
             if (queued)
                 out = direct;
             queue_direct();
