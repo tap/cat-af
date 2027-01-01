@@ -31,6 +31,7 @@ namespace echo_eval {
         filter      impulse{};
         std::size_t captured{}, old_delay{}, delay{}, remaining{};
         float       mic_energy{}, residual_energy{}, mix{};
+        float       prediction_power{}, innovation_power{}, correlation{};
         bool        armed{};
 
         static float dot(const float* x, const float* y, std::size_t n) noexcept {
@@ -146,18 +147,30 @@ namespace echo_eval {
         }
 
         void observe(bool fitted, bool disrupted, std::size_t anchor, const history& render, const history& whitened,
-                     const float* mic) noexcept {
+                     const float* mic, const float* error) noexcept {
             const bool start = armed && disrupted;
             armed            = fitted;
             if (remaining || (!captured && !start))
                 return;
-            if (!captured)
-                old_delay = anchor;
+            if (!captured) {
+                old_delay        = anchor;
+                prediction_power = innovation_power = correlation = 0;
+            }
+            // Even independent voices can briefly align at another lag.
+            // At a real displacement the old prediction disappears from
+            // the mic, so its negative must be present in the residual.
+            for (std::size_t i = 0; i < H; ++i) {
+                const float estimate = mic[i] - error[i];
+                prediction_power += estimate * estimate;
+                innovation_power += error[i] * error[i];
+                correlation += estimate * error[i];
+            }
             std::copy_n(mic, H, onset.begin() + captured);
             captured += H;
             if (captured == span) {
                 captured = 0;
-                if (acquire(render, whitened)) {
+                if (correlation < -.5f * prediction_power && correlation < -.25f * innovation_power
+                    && acquire(render, whitened)) {
                     remaining = duration;
                     mix = mic_energy = residual_energy = 0;
                 }

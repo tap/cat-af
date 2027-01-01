@@ -409,6 +409,35 @@ def check_shared_band(hop):
     print(f"adaptive, {hop} frames passed simultaneous playback fade and low-band speech.")
 
 
+def check_shared_pitch(hop):
+    """Briefly matching pitches must not displace a correctly fitted echo."""
+    rng = np.random.default_rng(5234)
+    count, start, delay = 64000, 48000, 160
+
+    def source(rms):
+        x = np.convolve(rng.normal(size=count), np.hanning(9), "same")
+        return x * rms / np.std(x)
+
+    render, local = source(.06), source(.04)
+    local[:start] = 0
+    # Same frequency, different phase, independent broadband components.
+    t = np.arange(768) / 16000
+    render[start - delay:start - delay + len(t)] += .08 * np.sin(2 * np.pi * 440 * t)
+    local[start:start + len(t)] += .08 * np.cos(2 * np.pi * 440 * t)
+    taps = rng.normal(size=640) * np.exp(-np.arange(640) / 128)
+    taps[0] = np.linalg.norm(taps) * .8
+    echo = np.convolve(render, np.r_[np.zeros(delay), taps])[:count] * .46 / np.linalg.norm(taps)
+    mic = echo + local + rng.normal(0, .0004, count)
+    y, stats = run(hop, np.column_stack((render, mic)), "adaptive")
+    assert not stats[:4].any() and not stats[11], stats
+    q = slice(start, start + 4000)
+    gain, leak = np.linalg.lstsq(np.column_stack((local[q], echo[q])), y[q], rcond=None)[0]
+    error = np.linalg.norm(local[q] - y[q])
+    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
+    assert abs(leak) < .1 and error < .1 * np.linalg.norm(local[q]), (hop, leak, error)
+    print(f"adaptive, {hop} frames passed shared pitch in a stationary room.")
+
+
 def check_dynamic(hop, seed=6732):
     """Test detector memory and an independent quiet onset exactly at a delay jump."""
     rng = np.random.default_rng(seed)
@@ -609,6 +638,7 @@ if __name__ == "__main__":
             check_dynamic(size, 6732 + offset)
             check_diffuse(size, .00055, 451 + offset)
         check_shared_band(size)
+        check_shared_pitch(size)
         # Cuts through ongoing echo and a late mute during established speech.
         for seed in (1375, 1475):
             check_adaptive(size, seed)

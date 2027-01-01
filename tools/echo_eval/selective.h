@@ -875,7 +875,8 @@ namespace echo_eval {
                                  && estimate_error < -.25f * std::max(error_power, estimate_power);
                 const bool lost = !moving && anchored >= lock_time && !change.remaining && e.low_render > .5f
                                   && e.residual_low > .45f && e.ratio > .30f && e.related > .5f;
-                weak_speech.observe(e.ratio < .12f && reliable >= 5400, lost, anchor, render, whitened, mic.data() + H);
+                weak_speech.observe(e.ratio < .12f && reliable >= 5400, lost, anchor, render, whitened, mic.data() + H,
+                                    error.data() + H);
             }
             for (std::size_t k = 0; k <= H; ++k) {
                 const auto  d = input[k], r = residual[k], x = reference[k];
