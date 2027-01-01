@@ -506,7 +506,7 @@ def check_voiced(hop):
 
     # Score the quarter seconds where the false starts occurred. A
     # whole-clip average hides short bursts at syllable boundaries.
-    for seed, start in ((4, 213632), (11, 163456), (15, 215296)):
+    for seed, start in ((4, 213632), (11, 163456), (15, 215296), (24, 120832)):
         rng = np.random.default_rng(seed)
         render = np.zeros(n)
         i = 0
@@ -627,19 +627,23 @@ def check_dynamic(hop, seed=6732):
             assert loss > 30, (seed, hop, scenario, window, loss)
         local = check_overlap(scenario, echo, change)
 
-    def check_talker(playback, width, start, length):
-        echo = shift(playback, start)
+    def check_talker(playback, width, start, length, *, level=.5, scale=1., moved_echo=None):
+        echo = shift(playback, start) if moved_echo is None else moved_echo
         segment = slice(start, start + length)
         weak = np.zeros(n)
         talker = np.convolve(np.random.default_rng(1563).normal(size=length), np.hanning(17), "same")
-        weak[segment] = .5 * talker * np.std(echo[segment]) / np.std(talker)
+        weak[segment] = level * talker * np.std(echo[segment]) / np.std(talker)
         mic = echo + noise + weak
-        y, stats = run(hop, np.column_stack((playback, mic)), "adaptive")
+        y, stats = run(hop, scale * np.column_stack((playback, mic)), "adaptive")
         assert not stats[:4].any() and not stats[11], stats
+        y = y / scale
         # Score the first 50 ms separately on the original aligned moves.
         # Check the first 100 ms and the entire utterance at every offset.
-        windows = [slice(start, start + 1600), segment]
-        if start == change and length == len(voice):
+        # Short interjections are scored only while the talker is active.
+        windows = [segment]
+        if length > 1600:
+            windows.insert(0, slice(start, start + 1600))
+        if start == change and length == len(voice) and moved_echo is None:
             windows.insert(0, slice(start, start + 800))
         for window in windows:
             sources = np.column_stack((weak[window], echo[window]))
@@ -652,11 +656,31 @@ def check_dynamic(hop, seed=6732):
             # The send still includes these already-cancelled samples.
             prefix = slice(change, start)
             assert ratio(mic[prefix], y[prefix]) > 15, (hop, prefix)
-        if width in (9, 17) and start == change:
+        if width in (9, 17) and start == change and moved_echo is None:
             tail = slice(segment.stop, segment.stop + 1600)
             loss = ratio(echo[tail], y[tail])
             assert loss > 30, (seed, hop, width, tail, loss)
         return mic
+
+    def check_disconnect(playback, mic):
+        echo = shift(playback)
+        # Disconnect during and after fast adaptation. Check
+        # the split suffix alone as well as the original full
+        # hop from the cut. Include a non-segment boundary.
+        for elapsed in (1024, 4096):
+            for offset in (0, hop // 4, 43, hop // 2, 3 * hop // 4):
+                cut = change + elapsed + offset
+                for digital in (False, True):
+                    silent = mic.copy()
+                    silent[cut:] = 0 if digital else noise[cut:]
+                    y, stats = run(hop, np.column_stack((playback, silent)), "adaptive")
+                    assert not stats[:4].any() and not stats[11], stats
+                    suffix = slice(cut, cut + hop - offset)
+                    for window in (suffix, slice(cut, cut + hop)):
+                        loss = ratio(echo[window], y[window])
+                        assert loss > 30, (hop, window, digital, loss)
+                    if digital:
+                        assert not y[suffix].any(), (hop, suffix)
 
     def check_echo_only(playback, echo, label):
         y, stats = run(hop, np.column_stack((playback, echo + noise)), "adaptive")
@@ -693,7 +717,7 @@ def check_dynamic(hop, seed=6732):
                 mic = check_talker(playback, width, change, len(voice))
                 if width in (9, 17):
                     # End at different playback levels, including peaks.
-                    for length in (3200, 8000, 12000, 15000):
+                    for length in (800, 1200, 1600, 2000, 3200, 8000, 12000, 15000):
                         check_talker(playback, width, change, length)
                 if width == 17:
                     for offset in range(hop // 16, hop, hop // 16):
@@ -702,16 +726,32 @@ def check_dynamic(hop, seed=6732):
                     for fault in (change + hop, change + 2048):
                         check_restart(playback, mic, fault, 0)
 
-                    # Disconnect the acoustic path while the temporary
-                    # filter is live. It must not synthesize echo into a
-                    # microphone that now contains only background noise.
-                    cut = change + 4096
-                    silent = np.r_[mic[:cut], noise[cut:]]
-                    y, stats = run(hop, np.column_stack((playback, silent)), "adaptive")
-                    assert not stats[:4].any() and not stats[11], stats
-                    first = slice(cut, cut + hop)
-                    loss = ratio(shift(playback)[first], y[first])
-                    assert loss > 30, (hop, cut, loss)
+                    # The same input used to flip from muted to clear
+                    # under a 0.001% common gain change at hop 256.
+                    for scale in (1., .99999, .5):
+                        check_talker(playback, width, change, len(voice), level=.345, scale=scale)
+
+                    check_disconnect(playback, mic)
+
+            if width == 17 and seed == 6734:
+                # An overly conservative diffuse model silences this talker.
+                for offset in (64, 96):
+                    check_talker(playback, width, change + offset, len(voice))
+
+            if width == 17 and 6732 <= seed <= 6739:
+                # A previously short tail cannot rule out late energy in
+                # the new room. Change decay at the move in both directions.
+                for old, new in ((215, 600), (600, 215)):
+                    generator = deepcopy(room_rng)
+                    make_room = partial(room, decay=old, length=1120 if old == 215 else 3120,
+                                        generator=generator)
+                    make_room(197, .85)
+                    before = make_room(117, .92)(playback)
+                    after = room(489, -.58, new, 1120 if new == 215 else 3120, generator)(playback)
+                    echo = np.r_[before[:change], after[change:]]
+                    check_echo_only(playback, echo, ("decay change", old, new))
+                    if seed == 6732 and new == 600:
+                        check_talker(playback, width, change, len(voice), moved_echo=echo)
 
             if width == 17 and seed in (6732, 6738):
                 for decay, length in ((450, 2340), (600, 3120)):

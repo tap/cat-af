@@ -20,14 +20,14 @@ namespace echo_eval {
     class overlap_recovery {
         static constexpr std::size_t duration = 24000, attack = 1600;
         static constexpr std::size_t span = 512, taps = 512, lead = 64, stride = 4;
-        static constexpr std::size_t lookahead = 128;
-        using residual                         = std::array<float, H + lookahead>;
-        using samples                          = std::array<float, span>;
-        using filter                           = std::array<float, taps>;
-        using rows                             = std::array<float, span / stride>;
-        using frame                            = std::array<float, 2 * H>;
-        using lags                             = std::array<float, History + 1>;
-        using history                          = std::array<float, History + 2 * H + 1>;
+        static constexpr std::size_t lookahead = 128, segment = 16;
+        using residual = std::array<float, H + lookahead>;
+        using samples  = std::array<float, span>;
+        using filter   = std::array<float, taps>;
+        using rows     = std::array<double, span / stride>;
+        using frame    = std::array<float, 2 * H>;
+        using lags     = std::array<float, History + 1>;
+        using history  = std::array<float, History + 2 * H + 1>;
         static_assert(H == 128 || H == 256);
         static_assert(span >= 2 * H && span % H == 0 && H % stride == 0);
         static_assert(History >= span + taps && span - H > 200);
@@ -40,6 +40,23 @@ namespace echo_eval {
         float                       prediction_power{}, innovation_power{}, correlation{};
         float                       mic_energy{}, residual_energy{}, normal_energy{}, mix{}, recent{};
 
+        float coupling_mic{}, coupling_render{};
+
+        // A second, more diffuse model tests the *new* room. Give the
+        // direct reflection a narrow peak, plus a tail with a power
+        // time constant of 450 samples. The two exponentials in the
+        // tail integrate to approximately 450 + 37.5 samples.
+        static constexpr std::size_t diffuse = 1536;
+        using spread                         = std::array<float, diffuse>;
+        static spread late_weights() noexcept {
+            spread w{};
+            for (std::size_t j = 0; j < diffuse; ++j) {
+                const float d = float(diffuse - 1 - lead) - float(j);
+                w[j]          = std::exp(d < 0 ? d / 37.5f : -d / 450.f) / 488.f + .05f * std::exp(-std::abs(d) / 2.f);
+            }
+            return w;
+        }
+        inline static const auto late = late_weights();
         // The short fit can mistake late reverberation for a local source.
         // Use the lag detector's longer-term cross-correlation to check
         // how much of the learned room lies beyond the temporary path.
@@ -51,8 +68,9 @@ namespace echo_eval {
             return dot(x - taps, x - taps, taps) / (early + 1.e-9f);
         }
 
-        static float dot(const float* x, const float* y, std::size_t n) noexcept {
-            float sum = 0;
+        template <class T, class U>
+        static auto dot(const T* x, const U* y, std::size_t n) noexcept {
+            decltype(T{} * U{}) sum = 0;
             for (std::size_t j = 0; j < n; ++j)
                 sum += x[j] * y[j];
             return sum;
@@ -76,50 +94,67 @@ namespace echo_eval {
         // gradients without allocating a dense matrix. The fitted impulse
         // is W X' a. Normalize the quadratic cost mic' a by mean expected
         // echo power and measured mic energy to remove level dependence.
-        float fit(const float* x, float loading) noexcept {
+        // Use double for the solve. With narrowband input, rounding
+        // each iteration to float can flip the decision at unity gain.
+        // Only the final, heavily loaded fit needs to produce taps.
+        struct fit_result {
+            float score;
+            float power;
+        };
+
+        template <std::size_t N>
+        fit_result fit(const float* x, double loading, const std::array<float, N>& weights, std::size_t offset = 0,
+                       std::array<float, N>* response = nullptr) const noexcept {
             const auto n = (span - skip) / stride;
             x += skip;
-            rows  r{}, direction{}, projected{};
-            float trace = 0;
+            const auto  width = N - offset;
+            const auto* w     = weights.data() + offset;
+            rows        r{}, direction{}, projected{};
+            double      trace = 0;
             for (std::size_t i = 0; i < n; ++i) {
                 r[i] = direction[i] = onset[skip + i * stride];
                 const auto* b       = x + i * stride;
-                for (std::size_t j = 0; j < taps; ++j)
-                    trace += b[j] * b[j] * prior[j];
+                for (std::size_t j = 0; j < width; ++j)
+                    trace += double(b[j]) * b[j] * w[j];
             }
-            const float mean   = trace / float(n);
-            const float energy = dot(r.data(), r.data(), n);
-            impulse.fill(0);
+            const double mean   = trace / double(n);
+            const double energy = dot(r.data(), r.data(), n);
+            if (response)
+                response->fill(0);
             if (mean < 1.e-6f || energy < float(n) * 1.e-6f)
-                return 0;
-            float cost = 0, rr = energy;
+                return {};
+            double cost = 0, rr = energy;
             for (int k = 0; k < 16 && rr > 1.e-8f * energy; ++k) {
-                filter delta{};
+                std::array<double, N> delta{};
                 for (std::size_t i = 0; i < n; ++i) {
                     const auto* b = x + i * stride;
-                    for (std::size_t j = 0; j < taps; ++j)
+                    for (std::size_t j = 0; j < width; ++j)
                         delta[j] += b[j] * direction[i];
                 }
-                for (std::size_t j = 0; j < taps; ++j)
-                    delta[j] *= prior[j];
+                for (std::size_t j = 0; j < width; ++j)
+                    delta[j] *= w[j];
                 for (std::size_t i = 0; i < n; ++i)
-                    projected[i] = dot(x + i * stride, delta.data(), taps) + loading * mean * direction[i];
-                const float denom = dot(direction.data(), projected.data(), n);
+                    projected[i] = dot(x + i * stride, delta.data(), width) + loading * mean * direction[i];
+                const double denom = dot(direction.data(), projected.data(), n);
                 if (!(denom > 0))
-                    return 0;
-                const float step = rr / denom;
+                    return {};
+                const double step = rr / denom;
                 cost += step * rr;
-                for (std::size_t j = 0; j < taps; ++j)
-                    impulse[j] += step * delta[j];
+                if (response) {
+                    for (std::size_t j = 0; j < width; ++j)
+                        (*response)[j] += float(step * delta[j]);
+                }
                 for (std::size_t i = 0; i < n; ++i)
                     r[i] -= step * projected[i];
-                const float next = dot(r.data(), r.data(), n);
+                const double next = dot(r.data(), r.data(), n);
                 for (std::size_t i = 0; i < n; ++i)
                     direction[i] = r[i] + next / rr * direction[i];
                 rr = next;
             }
-            const float score = cost * mean / energy;
-            return std::isfinite(score) ? score : 0.f;
+            const double score = cost * mean / energy;
+            if (!std::isfinite(score))
+                return {};
+            return {float(score), float(cost / double(n))};
         }
 
         // Several competing lags can come from independent talkers.
@@ -181,13 +216,13 @@ namespace echo_eval {
             for (int i = 0; i < 3; ++i) {
                 const auto peak = std::max_element(scores.begin(), scores.begin() + last + 1);
                 const auto d    = std::size_t(peak - scores.begin());
-                if (i == 2 && *peak > .75f * strongest) {
+                if (i == 2 && *peak > .5f * strongest) {
                     const auto* winner = reference.data() + History - lag + skip;
                     if (*peak > .9f * strongest || periodic(winner, span - skip))
                         return false;
                 }
                 const auto* x    = render.data() + start - (std::max(d, lead) - lead) - (taps - 1);
-                const float cost = fit(x, .0036f);
+                const float cost = fit(x, .0036, prior).score;
                 if (!(cost > limit))
                     return false;
                 // A stronger, later reflection can place the direct
@@ -203,10 +238,24 @@ namespace echo_eval {
             if (distance(chosen, old_delay) < 32)
                 return false;
             delay = chosen - lead;
+            // A short room can become a long one. Check the gain
+            // required to explain the onset as reverberation, using
+            // up to 96 ms of available history. Shrink the previous
+            // amplitude gain toward a nominal 6 dB return loss in log
+            // space, giving the old path a quarter of the weight.
+            // The new path can have a different gain.
+            const auto      stop     = start - delay + 1;
+            const auto      width    = std::min(stop, diffuse);
+            const auto      model    = fit(render.data() + stop - width, .0036, late, diffuse - width);
+            const float     coupling = std::sqrt(coupling_mic / (coupling_render + 1.e-9f));
+            constexpr float nominal  = .5f;
+            const float     expected = nominal * nominal * std::sqrt(coupling / nominal);
+            if (!(model.power > .78f * expected))
+                return false;
             // Use the existing one-hop lookahead and heavier loading for
             // the initial prediction to avoid fitting the local voice.
             const auto* x = render.data() + start - delay - (taps - 1);
-            return fit(x, .65f) > 0;
+            return fit(x, .65, prior, 0, &impulse).score > 0;
         }
 
         // Find the first sample above the residual power floor in one hop.
@@ -229,8 +278,15 @@ namespace echo_eval {
             const auto first    = quiet_prefix(error.data(), floor);
             if (first >= stride && first < H && skip < H) {
                 back = (H - first) / stride * stride;
-                skip = 0;
-                std::copy_n(mic.data() + H - back, back, onset.data());
+                // A single excursion can mark the old room as new.
+                // Require sustained disruption in the recovered suffix.
+                const auto* past = error.data() + H - back;
+                if (dot(past, past, back) < floor * float(back))
+                    back = 0;
+                if (back) {
+                    skip = 0;
+                    std::copy_n(mic.data() + H - back, back, onset.data());
+                }
             }
             skip     = (skip + stride - 1) / stride * stride;
             captured = back;
@@ -251,26 +307,76 @@ namespace echo_eval {
             }
         }
 
+        // A hard speech gate leaves a step even when the residual
+        // echo is still loud. A seventh difference rejects smooth
+        // changes. Compare the strongest edge to the high-frequency
+        // background after it, leaving the step response out of that
+        // estimate. Defer edges peaking in the following segment.
+        static std::size_t abrupt_end(const float* x) noexcept {
+            float       peak = 0, background = 0;
+            std::size_t index = 0;
+            for (std::size_t i = 0; i + 7 < lookahead; ++i) {
+                const auto* p = x + i;
+                const float v = (p[0] - p[7]) - 7.f * (p[1] - p[6]) + 21.f * (p[2] - p[5]) - 35.f * (p[3] - p[4]);
+                if (i < segment + 4 && v * v > peak) {
+                    peak  = v * v;
+                    index = i;
+                }
+                else if (i >= segment + 8)
+                    background += v * v;
+            }
+            // Approximately seven times the RMS of the 97 later samples.
+            return peak > .5f * background && index < segment ? index + 4 : 0;
+        }
+
+        // A loud prefix can conceal a disconnected microphone. Test
+        // forward from each sample and bound the ordinary overlap-add
+        // tail as well. Leave any returning audio to the normal send.
+        static std::size_t safe_prefix(const frame& mic, const residual& err, std::array<float, H>& out,
+                                       std::size_t begin) noexcept {
+            constexpr float floor = segment * .5e-6f;
+            auto            safe  = H;
+            for (auto j = begin; j < H; ++j) {
+                if (mic[j] * mic[j] >= floor)
+                    continue;
+                const float live = dot(mic.data() + j, mic.data() + j, segment);
+                if (live >= floor)
+                    continue;
+                if (safe == H && dot(err.data() + j, err.data() + j, segment) > 4.f * live)
+                    safe = j;
+                if (safe < H)
+                    out[j] = std::clamp(out[j], -std::abs(mic[j]), std::abs(mic[j]));
+            }
+            return safe;
+        }
+
         // Check the next 8 ms using the existing one-hop delay. Compare
         // with a slower estimate of speech power (64 ms), including an
         // allowance for residual echo that follows the mic level. After
         // a drop, require stronger evidence to reopen than to stay open.
         void blend(const frame& mic, const residual& err, std::array<float, H>& out, std::size_t begin, float weight,
-                   bool stop) noexcept {
-            constexpr std::size_t segment = 16;
-            for (std::size_t i = 0; i < H; i += segment) {
+                   bool stop, std::size_t safe) noexcept {
+            for (std::size_t i = 0; i < safe; i += segment) {
                 if (i + segment <= begin)
                     continue;
                 const auto  first  = std::max(i, begin);
                 const auto  end    = i + segment;
                 const float energy = dot(err.data() + first, err.data() + first, end - first);
                 recent += (energy - float(end - first) * recent) / 1024.f;
-                float target = stop ? 0.f : weight;
-                if (!stop && remaining <= duration - attack) {
+                std::size_t cut    = 0;
+                float       target = stop ? 0.f : weight;
+                if (!stop && remaining <= duration - 256) {
                     const float ahead       = dot(err.data() + end, err.data() + end, lookahead);
                     const float input_power = dot(mic.data() + end, mic.data() + end, lookahead);
                     const float ratio       = ahead / (lookahead * recent + .075f * input_power + 1.e-9f);
-                    if (ratio < (quiet ? .45f : .25f)) {
+
+                    if (ahead < .5f * input_power && ratio < 1.5f)
+                        cut = abrupt_end(mic.data() + i);
+                    if (cut) {
+                        stop   = true;
+                        target = 0;
+                    }
+                    else if (ratio < (quiet ? .45f : .25f)) {
                         quiet += segment;
                         target = 0;
                         if (quiet >= 256)
@@ -279,20 +385,23 @@ namespace echo_eval {
                     else
                         quiet = 0;
                 }
-                for (std::size_t j = first; j < end; ++j) {
+                for (std::size_t j = first; j < std::min(end, safe); ++j) {
                     const float fade = float(j - first + 1) / float(end - first);
-                    const float g    = mix + fade * (target - mix);
+                    // Finish a short fade before a hard cutoff.
+                    const float g = cut ? mix * std::clamp((float(i + cut - 1) - float(j)) / 4.f, 0.f, 1.f)
+                                        : mix + fade * (target - mix);
                     out[j] += g * (err[j] - out[j]);
                 }
                 mix = target;
             }
-            remaining = stop ? 0 : remaining - H;
+            remaining = (stop || safe < H) ? 0 : remaining - H;
         }
 
       public:
         void reset() noexcept {
             room.fill(0);
-            armed    = 0;
+            coupling_mic = coupling_render = 0;
+            armed                          = 0;
             captured = remaining = 0;
         }
 
@@ -306,6 +415,19 @@ namespace echo_eval {
 
         void observe(bool fitted, bool disrupted, std::size_t anchor, const history& render, const history& whitened,
                      const frame& mic, const frame& error) noexcept {
+            // Track pre-emphasized echo coupling only on trusted
+            // fits, using the same time constant at both hop sizes.
+            if (fitted && anchor <= History) {
+                constexpr float fade = H == 128 ? .9f : .81f;
+                float           g    = 0;
+                for (std::size_t j = H; j < 2 * H; ++j) {
+                    const auto m = mic[j] - .95f * mic[j - 1];
+                    g += m * m;
+                }
+                const auto* x   = whitened.data() + History + 1 + H - anchor;
+                coupling_mic    = fade * coupling_mic + g;
+                coupling_render = fade * coupling_render + dot(x, x, H);
+            }
             const bool start = armed && disrupted;
             // A move late in a hop can first give an intermediate error
             // ratio. Allow one such hop between a good fit and disruption.
@@ -357,6 +479,7 @@ namespace echo_eval {
             residual    err{};
             for (std::size_t i = begin; i < err.size(); ++i)
                 err[i] = mic[i] - dot(x + i, impulse.data(), taps);
+            const auto  safe   = safe_prefix(mic, err, out, begin);
             const float memory = H == 128 ? .8f : .64f;
             const auto  input  = dot(mic.data() + begin, mic.data() + begin, H - begin);
             const auto  error  = dot(err.data() + begin, err.data() + begin, H - begin);
@@ -380,7 +503,7 @@ namespace echo_eval {
             }
             else if (remaining <= duration - span && normal_energy < residual_energy)
                 weight = H == 128 ? .9375f : .875f;
-            blend(mic, err, out, begin, weight, stop);
+            blend(mic, err, out, begin, weight, stop, safe);
             return true;
         }
     };
