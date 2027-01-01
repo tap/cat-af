@@ -438,6 +438,39 @@ def check_shared_pitch(hop):
     print(f"adaptive, {hop} frames passed shared pitch in a stationary room.")
 
 
+def check_handoff(hop):
+    """A temporary predictor must not sustain an echo after the normal send recovers."""
+    rng = np.random.default_rng(9034)
+    n = 80000
+    start = 49152 + rng.integers(1, 256)
+    t = np.arange(n) / 16000
+    source = np.convolve(rng.uniform(-.32, .32, n), [.2, .6, .2], "same")
+    filtered = np.convolve(source, np.hanning(25), "same")
+    filtered *= np.linalg.norm(source) / np.linalg.norm(filtered)
+    render = filtered * (.62 + .36 * np.sin(2 * np.pi * (3 * t + .4 * t**2)))
+    noise = rng.normal(0, .00033, n)
+
+    def room(delay, gain):
+        taps = rng.normal(size=1120) * np.exp(-np.arange(1120) / 215)
+        taps[0] = gain * np.linalg.norm(taps)
+        return np.convolve(render, np.r_[np.zeros(delay), taps])[:n] * .46 / np.linalg.norm(taps)
+
+    before = room(rng.integers(90, 220), .92)
+    after = room(rng.integers(380, 780), -.58)
+    echo = np.r_[before[:start], after[start:]]
+    voice = np.convolve(rng.normal(size=16000), np.hanning(17), "same")
+    q = slice(start, start + len(voice))
+    local = np.zeros(n)
+    local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
+    y, stats = run(hop, np.column_stack((render, echo + noise + local)), "adaptive")
+    assert not stats[:4].any() and not stats[11], stats
+    gain, leak = np.linalg.lstsq(np.column_stack((local[q], echo[q])), y[q], rcond=None)[0]
+    snr = 20 * np.log10(np.linalg.norm(local[q]) / max(np.linalg.norm(y[q] - local[q]), 1.e-10))
+    assert 10**(-3 / 20) <= gain <= 10**(3 / 20), (hop, gain)
+    assert abs(leak) < .3 and snr > -2, (hop, leak, snr)
+    print(f"adaptive, {hop} frames passed sustained speech during room recovery.")
+
+
 def check_dynamic(hop, seed=6732):
     """Test detector memory and an independent quiet onset exactly at a delay jump."""
     rng = np.random.default_rng(seed)
@@ -648,6 +681,7 @@ if __name__ == "__main__":
             check_diffuse(size, .00055, 451 + offset)
         check_shared_band(size)
         check_shared_pitch(size)
+        check_handoff(size)
         # Cuts through ongoing echo and a late mute during established speech.
         for seed in (1375, 1475):
             check_adaptive(size, seed)

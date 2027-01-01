@@ -30,7 +30,7 @@ namespace echo_eval {
         samples     onset{};
         filter      impulse{};
         std::size_t captured{}, skip{}, old_delay{}, delay{}, remaining{};
-        float       mic_energy{}, residual_energy{}, mix{};
+        float       mic_energy{}, residual_energy{}, normal_energy{}, mix{};
         float       prediction_power{}, innovation_power{}, correlation{};
         bool        armed{};
 
@@ -181,7 +181,7 @@ namespace echo_eval {
                 if (correlation < -.5f * prediction_power && correlation < -.25f * innovation_power
                     && acquire(render, whitened)) {
                     remaining = duration;
-                    mix = mic_energy = residual_energy = 0;
+                    mix = mic_energy = residual_energy = normal_energy = 0;
                 }
             }
         }
@@ -201,7 +201,8 @@ namespace echo_eval {
             const auto  error  = dot(err.data(), err.data(), H);
             mic_energy         = memory * mic_energy + input;
             residual_energy    = memory * residual_energy + error;
-            if (!(residual_energy < 4.f * mic_energy) || !(error <= 4.f * input)) {
+            normal_energy      = memory * normal_energy + dot(out.data(), out.data(), H);
+            if (!(residual_energy < mic_energy) || !(error <= 4.f * input)) {
                 remaining = 0;
                 return false;
             }
@@ -215,6 +216,15 @@ namespace echo_eval {
                 const float step = rate * r / (.005f + dot(b.data(), b.data(), taps));
                 for (std::size_t j = 0; j < taps; ++j)
                     impulse[j] += step * b[j];
+            }
+            // Once the normal send recovers, avoid replacing a quieter
+            // signal with a louder residual. Keep the temporary path if
+            // the normal send is still nearly muted or contains more
+            // power. Smooth both decisions over the same interval.
+            float weight = 1.f;
+            if (remaining <= duration - attack) {
+                const float ratio = normal_energy / (residual_energy + 1.e-9f);
+                weight            = std::clamp(std::max(1.f - 4.f * ratio, ratio - .5f), 0.f, 1.f);
             }
             // A sudden fall in the residual after acquisition can
             // mean speech ended. Fade toward the normal send when it
@@ -230,6 +240,7 @@ namespace echo_eval {
                     if (target == 0 && mix == 0 && power < .15f * dot(mic + i, mic + i, segment))
                         stop = true;
                 }
+                target *= weight;
                 for (std::size_t j = 0; j < segment; ++j) {
                     const float fade = std::min(1.f, float(j + 1) / 32.f);
                     out[i + j] += (mix + fade * (target - mix)) * (err[i + j] - out[i + j]);
