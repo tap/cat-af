@@ -105,7 +105,7 @@ namespace echo_eval {
 
         template <std::size_t N>
         fit_result fit(const float* x, double loading, const std::array<float, N>& weights, std::size_t offset = 0,
-                       std::array<float, N>* response = nullptr) const noexcept {
+                       std::array<float, N>* response = nullptr, fit_result sufficient = {}) const noexcept {
             const auto n = (span - skip) / stride;
             x += skip;
             const auto  width = N - offset;
@@ -134,13 +134,35 @@ namespace echo_eval {
                 }
                 for (std::size_t j = 0; j < width; ++j)
                     delta[j] *= w[j];
-                for (std::size_t i = 0; i < n; ++i)
+                // Evaluate four rows in parallel without reassociating
+                // the products in any one dot product.
+                std::size_t row = 0;
+                for (; row + 4 <= n; row += 4) {
+                    double      sum[4]{};
+                    const auto* b = x + row * stride;
+                    for (std::size_t j = 0; j < width; ++j)
+                        for (std::size_t i = 0; i < 4; ++i)
+                            sum[i] += b[j + i * stride] * delta[j];
+                    for (std::size_t i = 0; i < 4; ++i)
+                        projected[row + i] = sum[i] + loading * mean * direction[row + i];
+                }
+                for (std::size_t i = row; i < n; ++i)
                     projected[i] = dot(x + i * stride, delta.data(), width) + loading * mean * direction[i];
                 const double denom = dot(direction.data(), projected.data(), n);
                 if (!(denom > 0))
                     return {};
                 const double step = rr / denom;
                 cost += step * rr;
+                // Every accepted CG step adds nonnegative cost. Stop
+                // only when the rounded value already exceeds the
+                // last bound that could affect this decision. Always
+                // finish a fit used to rank lags or produce taps.
+                if constexpr (N == diffuse) {
+                    if (!response && sufficient.power > 0 && float(cost / double(n)) > sufficient.power)
+                        break;
+                }
+                else if (!response && sufficient.score > 0 && float(cost * mean / energy) > sufficient.score)
+                    break;
                 if (response) {
                     for (std::size_t j = 0; j < width; ++j)
                         (*response)[j] += float(step * delta[j]);
@@ -172,42 +194,95 @@ namespace echo_eval {
             return false;
         }
 
-        // The lag tracker's history still includes the old room. Search
-        // only the first 32 ms of the new signal, including alternate
-        // reflections. Any plausible echo-only fit vetoes the override.
-        bool acquire(const history& render, const history& whitened) noexcept {
-            const auto start = render.size() - span - back;
-            // Keep a predecessor for pre-emphasis, even at the furthest lag.
-            const auto last = start - taps + lead;
-            samples    high{};
+        struct reflections {
+            std::array<std::size_t, 3> delay{};
+            std::array<float, 3>       strength{};
+            float                      coherence{};
+        };
+
+        static auto distance(std::size_t a, std::size_t b) noexcept {
+            return std::max(a, b) - std::min(a, b);
+        }
+
+        // Correlate adjacent offsets together. Each lane still visits
+        // samples in order, even when the compiler uses vector loads.
+        void scan(const float* x, std::size_t count, const samples& high, lags& scores,
+                  std::size_t furthest) const noexcept {
+            constexpr std::size_t lanes = 8;
+            std::size_t           j     = 0;
+            for (; j + lanes <= count; j += lanes) {
+                float cross[lanes]{}, energy[lanes]{};
+                for (auto i = skip; i < span; ++i) {
+                    for (std::size_t k = 0; k < lanes; ++k) {
+                        const float v = x[j + i + k];
+                        cross[k] += v * high[i];
+                        energy[k] += v * v;
+                    }
+                }
+                for (std::size_t k = 0; k < lanes; ++k)
+                    scores[furthest - j - k] = cross[k] * cross[k] / (energy[k] + .0001f);
+            }
+            for (; j < count; ++j) {
+                const auto* p        = x + j + skip;
+                const auto  c        = dot(p, high.data() + skip, span - skip);
+                scores[furthest - j] = c * c / (dot(p, p, span - skip) + .0001f);
+            }
+        }
+
+        // Search only the first 32 ms of new signal. Pass just three
+        // peaks to the solver so its workspace can reuse this stack.
+        bool locate(const history& whitened, std::size_t last, reflections& peaks) const noexcept {
+            samples high{};
             for (std::size_t i = skip + 1; i < span; ++i)
                 high[i] = onset[i] - .95f * onset[i - 1];
             const float power = dot(high.data(), high.data(), span);
-            // Reattach samples shifted out while collecting the onset.
-            // reference[History] coincides with onset[0], so we can test
-            // even those lags too distant for a full predictor.
-            std::array<float, History + span> reference{};
-            const auto                        count = span - 2 * H + back;
-            std::copy_n(prefix.data(), count, reference.data());
-            std::copy_n(whitened.data() + 1, whitened.size() - 1 - back, reference.data() + count);
-            lags scores{};
-            for (std::size_t d = 0; d <= History; ++d) {
-                const auto* x = reference.data() + History - d;
-                const float c = dot(x + skip, high.data() + skip, span - skip);
-                scores[d]     = c * c / (dot(x + skip, x + skip, span - skip) + .0001f);
+            // Only the furthest windows need samples shifted out while
+            // collecting the onset. Stitch that boundary separately.
+            lags       scores{};
+            const auto count = span - 2 * H + back;
+            if (count) {
+                std::array<float, 2 * span - H> edge;
+                std::copy_n(prefix.data(), count, edge.data());
+                std::copy_n(whitened.data() + 1, span - 1, edge.data() + count);
+                scan(edge.data(), count, high, scores, History);
             }
-            const auto  distance  = [](std::size_t a, std::size_t b) { return std::max(a, b) - std::min(a, b); };
+            const auto* x = whitened.data() + 1;
+            scan(x, History + 1 - count, high, scores, History - count);
             const auto  best      = std::max_element(scores.begin(), scores.end());
             const auto  lag       = std::size_t(best - scores.begin());
             const float strongest = *best;
             if (lag < lead || lag > last || !(power > 0) || strongest < .12f * power || distance(lag, old_delay) < 32)
                 return false;
+            peaks.coherence = std::max(strongest / power, 1.f / 3.f);
+            for (std::size_t i = 0; i < peaks.delay.size(); ++i) {
+                const auto peak   = std::max_element(scores.begin(), scores.begin() + last + 1);
+                const auto d      = std::size_t(peak - scores.begin());
+                peaks.delay[i]    = d;
+                peaks.strength[i] = *peak;
+                if (i == 2 && *peak > .5f * strongest) {
+                    // An admissible lag always has a full window in x.
+                    const auto* winner = x + (History - count - lag) + skip;
+                    if (*peak > .9f * strongest || periodic(winner, span - skip))
+                        return false;
+                }
+                std::fill(scores.begin() + (d > 32 ? d - 32 : 0), scores.begin() + std::min(d + 33, scores.size()),
+                          0.f);
+            }
+            return true;
+        }
+
+        bool acquire(const history& render, const history& whitened) noexcept {
+            const auto  start = render.size() - span - back;
+            reflections peaks{};
+            if (!locate(whitened, start - taps + lead, peaks))
+                return false;
+            const auto lag = peaks.delay[0];
 
             // Late energy can make even an echo-only fit expensive.
             // A dominant reflection reduces this uncertainty. Bound the
             // correction for weak peaks: a second voice also weakens them.
             const float tail      = tail_fraction();
-            const float coherence = std::max(strongest / power, 1.f / 3.f);
+            const float coherence = peaks.coherence;
             // Reaching into the previous hop adds uncertainty about
             // which samples were recorded in the old room.
             const float floor = 3.f * (1.f + float(back) / span);
@@ -223,16 +298,12 @@ namespace echo_eval {
             float best_cost      = 0;
             auto  chosen         = lag;
             float dominant_cost  = 0;
-            for (int i = 0; i < 3; ++i) {
-                const auto peak = std::max_element(scores.begin(), scores.begin() + last + 1);
-                const auto d    = std::size_t(peak - scores.begin());
-                if (i == 2 && *peak > .5f * strongest) {
-                    const auto* winner = reference.data() + History - lag + skip;
-                    if (*peak > .9f * strongest || periodic(winner, span - skip))
-                        return false;
-                }
-                const auto* x    = render.data() + start - (std::max(d, lead) - lead) - (taps - 1);
-                const float cost = fit(x, .0036, prior).score;
+            for (std::size_t i = 0; i < peaks.delay.size(); ++i) {
+                const auto  d = peaks.delay[i];
+                const auto* x = render.data() + start - (std::max(d, lead) - lead) - (taps - 1);
+                const bool  contender =
+                    i == 0 || (d >= lead && d < chosen - lead && peaks.strength[i] >= .7f * peaks.strength[0]);
+                const float cost = fit<taps>(x, .0036, prior, 0, nullptr, {contender ? 0.f : limit, 0.f}).score;
                 if (!(cost > (long_tail ? floor : limit)))
                     return false;
                 tail_change = tail_change || cost <= limit;
@@ -241,12 +312,10 @@ namespace echo_eval {
                 // A stronger, later reflection can place the direct
                 // sound before the first tap. Prefer a credible earlier
                 // arrival when it explains the onset at lower cost.
-                if (i == 0 || (d >= lead && d < chosen - lead && *peak >= .7f * strongest && cost < best_cost)) {
+                if (i == 0 || (contender && cost < best_cost)) {
                     chosen    = d;
                     best_cost = cost;
                 }
-                std::fill(scores.begin() + (d > 32 ? d - 32 : 0), scores.begin() + std::min(d + 33, scores.size()),
-                          0.f);
             }
             // With conflicting room evidence, keep the dominant
             // peak unless moving earlier materially improves the fit.
@@ -263,11 +332,13 @@ namespace echo_eval {
             // The new path can have a different gain.
             const auto      stop     = start - delay + 1;
             const auto      width    = std::min(stop, diffuse);
-            const auto      model    = fit(render.data() + stop - width, .0036, late, diffuse - width);
             const float     coupling = std::sqrt(coupling_mic / (coupling_render + 1.e-9f));
             constexpr float nominal  = .5f;
             const float     expected = nominal * nominal * std::sqrt(coupling / nominal);
-            if (!(model.power > (tail_change ? .90f : .78f) * expected))
+            const float     required = (tail_change ? .90f : .78f) * expected;
+            const auto      model =
+                fit<diffuse>(render.data() + stop - width, .0036, late, diffuse - width, nullptr, {0.f, required});
+            if (!(model.power > required))
                 return false;
             // Use the existing one-hop lookahead and heavier loading for
             // the initial prediction to avoid fitting the local voice.

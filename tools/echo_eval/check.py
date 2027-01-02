@@ -786,6 +786,16 @@ def check_dynamic(hop, seed=6732):
                 # Include lags past the predictor and past the render
                 # history left at the end of onset collection.
                 delays = (1500, 1650, 1800, 1950) if seed == 6732 else (1650, 1950)
+                if seed == 6732:
+                    # With an aligned move, the 512-sample fit needs all
+                    # but its 64 leading taps before the detected lag.
+                    # Check the last usable lag, its successor and the
+                    # split between current and saved render history.
+                    split = 2048 + 2 * hop - 512
+                    last = split + 1 - (512 - 64)
+                    delays += (last, last + 1, 2048)
+                    if split < 2048:
+                        delays += (split, split + 1)
                 for delay in delays:
                     echo = np.r_[fixed(playback)[:change], other(playback, delay)[change:]]
                     check_echo_only(playback, echo, ("delay", delay))
