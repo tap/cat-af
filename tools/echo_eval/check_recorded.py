@@ -24,7 +24,7 @@ def normalize(x, level):
     return x * level / rms(x)
 
 
-def check_pair(far, near):
+def check_pair(far, near, seed, hop, *, check_silence=False):
     n, change = 96000, 57600
     active = slice(change, change + 24000)
     onset = slice(change, change + 1600)
@@ -32,7 +32,7 @@ def check_pair(far, near):
     voice = np.roll(near, -48157)[:n].copy()
     voice[:change] = 0
 
-    rng = np.random.default_rng(64407)
+    rng = np.random.default_rng(seed)
     noise = rng.normal(0, .0005, n)
     compressed = np.empty(n)
     power = 0.
@@ -51,14 +51,16 @@ def check_pair(far, near):
 
     # Keep the echo-only input identical to the paired double-talk run.
     def send(local):
-        y, stats = run(128, np.column_stack((playback, echo + noise + local)), "adaptive")
+        y, stats = run(hop, np.column_stack((playback, echo + noise + local)), "adaptive")
         assert not stats[:4].any() and not stats[11], stats
         return y
 
-    quiet = send(0.)
-    loss = 20 * np.log10(rms(echo[onset]) / max(rms(quiet[onset]), 1.e-10))
-    assert loss > 30, loss
-    print(f"Echo-only first 100 ms, {loss:.2f} dB attenuation")
+    print(f"Recorded pair at seed {seed}, hop {hop}")
+    if check_silence:
+        quiet = send(0.)
+        loss = 20 * np.log10(rms(echo[onset]) / max(rms(quiet[onset]), 1.e-10))
+        assert loss > 30, loss
+        print(f"Echo-only first 100 ms, {loss:.2f} dB attenuation")
     y = send(voice)
     for window in (onset, active):
         sources = np.column_stack((voice[window], echo[window]))
@@ -70,7 +72,14 @@ def check_pair(far, near):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        sys.exit("Usage: check_recorded.py ECHO_EVAL FAR_F32LE NEAR_F32LE")
-    check_pair(clip(sys.argv[2], "9da81bd48ff235949eed377763cebf2a5a84ad241da5a3eec9a5942259156fec"),
-               clip(sys.argv[3], "bea438a0ea1ace0b428b33c7c30a07b4f2a51c30d797ebdf29de7c1f34c22b5f"))
+    if len(sys.argv) not in (4, 5):
+        sys.exit("Usage: check_recorded.py ECHO_EVAL FAR_F32LE NEAR_F32LE [ALTERNATE_FAR_F32LE]")
+    far = clip(sys.argv[2], "9da81bd48ff235949eed377763cebf2a5a84ad241da5a3eec9a5942259156fec")
+    near = clip(sys.argv[3], "bea438a0ea1ace0b428b33c7c30a07b4f2a51c30d797ebdf29de7c1f34c22b5f")
+    check_pair(far, near, 64407, 128, check_silence=True)
+    if len(sys.argv) == 5:
+        # A dip in the local voice must not hand back to a louder
+        # echo during fast adaptation. The first speaker is now local.
+        alternate = clip(sys.argv[4], "de01f5eee07b134e7c760f79f076f20eeecd90c0c62cd9c82057f4aeafd7c923")
+        for size in (128, 256):
+            check_pair(alternate, far, 64584, size)

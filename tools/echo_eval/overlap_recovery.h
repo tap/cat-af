@@ -356,6 +356,10 @@ namespace echo_eval {
         // a drop, require stronger evidence to reopen than to stay open.
         void blend(const frame& mic, const residual& err, std::array<float, H>& out, std::size_t begin, float weight,
                    bool stop, std::size_t safe) noexcept {
+            // A pause in weak speech can look like convergence. During
+            // fast adaptation hand back only to a quieter ordinary send.
+            // The independent disconnect guard still takes priority.
+            const bool can_release = remaining <= duration - attack || normal_energy < residual_energy;
             for (std::size_t i = 0; i < safe; i += segment) {
                 if (i + segment <= begin)
                     continue;
@@ -365,7 +369,7 @@ namespace echo_eval {
                 recent += (energy - float(end - first) * recent) / 1024.f;
                 std::size_t cut    = 0;
                 float       target = stop ? 0.f : weight;
-                if (!stop && remaining <= duration - 256) {
+                if (!stop && can_release && remaining <= duration - 256) {
                     const float ahead       = dot(err.data() + end, err.data() + end, lookahead);
                     const float input_power = dot(mic.data() + end, mic.data() + end, lookahead);
                     const float ratio       = ahead / (lookahead * recent + .075f * input_power + 1.e-9f);
