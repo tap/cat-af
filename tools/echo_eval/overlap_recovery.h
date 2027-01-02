@@ -40,7 +40,7 @@ namespace echo_eval {
         float                       prediction_power{}, innovation_power{}, correlation{};
         float                       mic_energy{}, residual_energy{}, normal_energy{}, mix{}, recent{};
 
-        bool  tail_change{};
+        bool  tail_change{}, falling{}, dipped{};
         float coupling_mic{}, coupling_render{};
 
         // A second, more diffuse model tests the *new* room. Give the
@@ -410,7 +410,21 @@ namespace echo_eval {
                     }
                     else
                         quiet = 0;
+
+                    // The 64 ms estimate starts at zero. For its first
+                    // two time constants a gradual ending can miss the
+                    // quiet threshold. Require two low readings and a
+                    // normal send already at least 20 dB quieter.
+                    // This only changes the mix. A pause must not
+                    // retire the predictor or advance the quiet timer.
+                    const bool low = remaining > duration - 2048 && ratio < .5f;
+                    dipped         = normal_energy < .01f * residual_energy && (dipped ? ratio < .7f : falling && low);
+                    falling        = low;
+                    if (dipped)
+                        target = 0;
                 }
+                else
+                    falling = dipped = false;
                 for (std::size_t j = first; j < std::min(end, safe); ++j) {
                     const float fade = float(j - first + 1) / float(end - first);
                     // Finish a short fade before a hard cutoff.
@@ -484,6 +498,7 @@ namespace echo_eval {
                     remaining = duration;
                     quiet     = 0;
                     recent    = 0;
+                    falling = dipped = false;
                     mix = mic_energy = residual_energy = normal_energy = 0;
                 }
             }

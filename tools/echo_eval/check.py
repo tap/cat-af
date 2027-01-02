@@ -627,12 +627,15 @@ def check_dynamic(hop, seed=6732):
             assert loss > 30, (seed, hop, scenario, window, loss)
         local = check_overlap(scenario, echo, change)
 
-    def check_talker(playback, width, start, length, *, level=.5, scale=1., moved_echo=None):
+    def check_talker(playback, width, start, length, *, level=.5, scale=1., moved_echo=None, fade=False):
         echo = shift(playback, start) if moved_echo is None else moved_echo
         segment = slice(start, start + length)
         weak = np.zeros(n)
         talker = np.convolve(np.random.default_rng(1563).normal(size=length), np.hanning(17), "same")
         weak[segment] = level * talker * np.std(echo[segment]) / np.std(talker)
+        if fade:
+            # Remove the step without changing the preceding speech level.
+            weak[segment.stop - 128:segment.stop] *= np.cos(np.linspace(0, np.pi / 2, 128))**2
         mic = echo + noise + weak
         y, stats = run(hop, scale * np.column_stack((playback, mic)), "adaptive")
         assert not stats[:4].any() and not stats[11], stats
@@ -719,6 +722,9 @@ def check_dynamic(hop, seed=6732):
                     # End at different playback levels, including peaks.
                     for length in (800, 1200, 1600, 2000, 3200, 8000, 12000, 15000):
                         check_talker(playback, width, change, length)
+                    # An 8 ms taper leaves no hard edge to trigger release.
+                    for length in (1600, 2000, 3200):
+                        check_talker(playback, width, change, length, fade=True)
                 if width == 17:
                     for offset in range(hop // 16, hop, hop // 16):
                         check_talker(playback, width, change + offset, len(voice))
