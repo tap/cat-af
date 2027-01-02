@@ -20,7 +20,7 @@ namespace echo_eval {
     class overlap_recovery {
         static constexpr std::size_t duration = 24000, attack = 1600;
         static constexpr std::size_t span = 512, taps = 512, lead = 64, stride = 4;
-        static constexpr std::size_t lookahead = 128, segment = 16;
+        static constexpr std::size_t lookahead = 128, segment = 16, memory_samples = 1024;
         using residual = std::array<float, H + lookahead>;
         using samples  = std::array<float, span>;
         using filter   = std::array<float, taps>;
@@ -40,7 +40,7 @@ namespace echo_eval {
         float                       prediction_power{}, innovation_power{}, correlation{};
         float                       mic_energy{}, residual_energy{}, normal_energy{}, mix{}, recent{};
 
-        bool  tail_change{};
+        bool  tail_change{}, falling{}, dipped{};
         float coupling_mic{}, coupling_render{};
 
         // A second, more diffuse model tests the *new* room. Give the
@@ -388,7 +388,7 @@ namespace echo_eval {
                 const auto  first  = std::max(i, begin);
                 const auto  end    = i + segment;
                 const float energy = dot(err.data() + first, err.data() + first, end - first);
-                recent += (energy - float(end - first) * recent) / 1024.f;
+                recent += (energy - float(end - first) * recent) / float(memory_samples);
                 std::size_t cut    = 0;
                 float       target = stop ? 0.f : weight;
                 if (!stop && can_release && remaining <= duration - 256) {
@@ -410,7 +410,30 @@ namespace echo_eval {
                     }
                     else
                         quiet = 0;
+
+                    // The first prediction starts two hops before the
+                    // end of collection. Allow one time constant after
+                    // collection to observe a weak voice. Until the
+                    // power estimate settles, a gradual ending may
+                    // still miss the quiet threshold.
+                    const auto elapsed = duration - remaining + end;
+                    const bool settling =
+                        elapsed + lookahead >= 2 * H + memory_samples && elapsed <= 2 * memory_samples;
+                    // A low residual alone may be ongoing speech.
+                    // Require evidence of over-subtraction in two
+                    // successive windows. For prediction p = mic - err,
+                    // err.p must be below -1/4 of the residual energy.
+                    const bool low =
+                        settling && ratio < .5f && dot(err.data() + end, mic.data() + end, lookahead) < .75f * ahead;
+                    // Only the mix changes. Keep training and leave
+                    // the retirement timer to the quiet detector.
+                    dipped  = normal_energy < .01f * residual_energy && (dipped ? ratio < .7f : falling && low);
+                    falling = low;
+                    if (dipped)
+                        target = 0;
                 }
+                else
+                    falling = dipped = false;
                 for (std::size_t j = first; j < std::min(end, safe); ++j) {
                     const float fade = float(j - first + 1) / float(end - first);
                     // Finish a short fade before a hard cutoff.
@@ -484,6 +507,7 @@ namespace echo_eval {
                     remaining = duration;
                     quiet     = 0;
                     recent    = 0;
+                    falling = dipped = false;
                     mix = mic_energy = residual_energy = normal_energy = 0;
                 }
             }
