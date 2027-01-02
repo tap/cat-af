@@ -750,7 +750,9 @@ def check_dynamic(hop, seed=6732):
                     after = room(489, -.58, new, 1120 if new == 215 else 3120, generator)(playback)
                     echo = np.r_[before[:change], after[change:]]
                     check_echo_only(playback, echo, ("decay change", old, new))
-                    if seed == 6732 and new == 600:
+                    # Pair the same move and noise with an independent
+                    # talker. The old tail must not veto the new onset.
+                    if (seed == 6732 and new == 600) or (new == 215 and seed in (6732, 6733, 6736, 6738)):
                         check_talker(playback, width, change, len(voice), moved_echo=echo)
 
             if width == 17 and seed in (6732, 6738):
