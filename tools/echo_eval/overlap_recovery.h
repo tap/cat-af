@@ -40,6 +40,7 @@ namespace echo_eval {
         float                       prediction_power{}, innovation_power{}, correlation{};
         float                       mic_energy{}, residual_energy{}, normal_energy{}, mix{}, recent{};
 
+        bool  tail_change{};
         float coupling_mic{}, coupling_render{};
 
         // A second, more diffuse model tests the *new* room. Give the
@@ -209,10 +210,19 @@ namespace echo_eval {
             const float coherence = std::max(strongest / power, 1.f / 3.f);
             // Reaching into the previous hop adds uncertainty about
             // which samples were recorded in the old room.
-            const float floor     = 3.f * (1.f + float(back) / span);
-            const float limit     = std::clamp(tail / (.04f * coherence), floor, 10.f);
-            float       best_cost = 0;
-            auto        chosen    = lag;
+            const float floor = 3.f * (1.f + float(back) / span);
+            const float limit = std::clamp(tail / (.04f * coherence), floor, 10.f);
+            // A long tail in the preceding room can overstate how
+            // expensive a fit to the new room should be. Keep the
+            // minimum cost at every lag. If only the old tail would
+            // veto recovery, demand more from the new-room test.
+            // Reconsider only when the measured tail at least doubles
+            // the cost requirement. Missing history is not evidence.
+            const bool long_tail = old_delay + 2 * taps <= History && limit >= 2.f * floor;
+            tail_change          = false;
+            float best_cost      = 0;
+            auto  chosen         = lag;
+            float dominant_cost  = 0;
             for (int i = 0; i < 3; ++i) {
                 const auto peak = std::max_element(scores.begin(), scores.begin() + last + 1);
                 const auto d    = std::size_t(peak - scores.begin());
@@ -223,8 +233,11 @@ namespace echo_eval {
                 }
                 const auto* x    = render.data() + start - (std::max(d, lead) - lead) - (taps - 1);
                 const float cost = fit(x, .0036, prior).score;
-                if (!(cost > limit))
+                if (!(cost > (long_tail ? floor : limit)))
                     return false;
+                tail_change = tail_change || cost <= limit;
+                if (i == 0)
+                    dominant_cost = cost;
                 // A stronger, later reflection can place the direct
                 // sound before the first tap. Prefer a credible earlier
                 // arrival when it explains the onset at lower cost.
@@ -235,6 +248,10 @@ namespace echo_eval {
                 std::fill(scores.begin() + (d > 32 ? d - 32 : 0), scores.begin() + std::min(d + 33, scores.size()),
                           0.f);
             }
+            // With conflicting room evidence, keep the dominant
+            // peak unless moving earlier materially improves the fit.
+            if (tail_change && best_cost > .9f * dominant_cost)
+                chosen = lag;
             if (distance(chosen, old_delay) < 32)
                 return false;
             delay = chosen - lead;
@@ -250,12 +267,14 @@ namespace echo_eval {
             const float     coupling = std::sqrt(coupling_mic / (coupling_render + 1.e-9f));
             constexpr float nominal  = .5f;
             const float     expected = nominal * nominal * std::sqrt(coupling / nominal);
-            if (!(model.power > .78f * expected))
+            if (!(model.power > (tail_change ? .90f : .78f) * expected))
                 return false;
             // Use the existing one-hop lookahead and heavier loading for
             // the initial prediction to avoid fitting the local voice.
             const auto* x = render.data() + start - delay - (taps - 1);
-            return fit(x, .65, prior, 0, &impulse).score > 0;
+            // Regularize more when the old tail is unreliable. Limit
+            // the influence of the local onset on the initial impulse.
+            return fit(x, tail_change ? 1. : .65, prior, 0, &impulse).score > 0;
         }
 
         // Find the first sample above the residual power floor in one hop.
@@ -295,7 +314,10 @@ namespace echo_eval {
         }
 
         void train(const float* x, const frame& mic, std::size_t begin) noexcept {
-            const float rate = remaining > duration - attack ? .20f : .015f;
+            // A disputed room fit can absorb a local onset. Give it
+            // less weight in each update until fast adaptation ends.
+            const float fast_rate = tail_change ? .15f : .20f;
+            const float rate      = remaining > duration - attack ? fast_rate : .015f;
             for (std::size_t i = begin + 1; i < H; ++i) {
                 filter b;
                 for (std::size_t j = 0; j < taps; ++j)
@@ -404,6 +426,7 @@ namespace echo_eval {
       public:
         void reset() noexcept {
             room.fill(0);
+            tail_change  = false;
             coupling_mic = coupling_render = 0;
             armed                          = 0;
             captured = remaining = 0;
@@ -505,7 +528,10 @@ namespace echo_eval {
                 const float ratio = normal_energy / (residual_energy + 1.e-9f);
                 weight            = std::clamp(std::max(1.f - 4.f * ratio, ratio - .5f), 0.f, 1.f);
             }
-            else if (remaining <= duration - span && normal_energy < residual_energy)
+            // In a long-to-short transition the ordinary send can
+            // still be muting the onset. Defer this blend until attack
+            // ends, retaining the independent quiet and power checks.
+            else if (!tail_change && remaining <= duration - span && normal_energy < residual_energy)
                 weight = H == 128 ? .9375f : .875f;
             blend(mic, err, out, begin, weight, stop, safe);
             return true;
