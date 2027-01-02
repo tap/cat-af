@@ -439,7 +439,7 @@ def check_shared_pitch(hop, seed):
     print(f"adaptive, {hop} frames passed shared pitch in a stationary room at seed {seed}.")
 
 
-def check_handoff(hop, seed, width=25):
+def check_handoff(hop, seed, width=25, *, tapered=False):
     """A temporary predictor must not sustain an echo after the normal send recovers."""
     rng = np.random.default_rng(seed)
     n = 80000
@@ -463,12 +463,22 @@ def check_handoff(hop, seed, width=25):
     q = slice(start, start + len(voice))
     local = np.zeros(n)
     local[q] = .5 * voice * np.std(echo[q]) / np.std(voice)
+    if tapered:
+        # Preserve the same level and room as the sustained talker.
+        # A pause in these off-grid onsets used to cut the voice short.
+        q = slice(start, start + 1600)
+        local[q.stop - 128:q.stop] *= np.cos(np.linspace(0, np.pi / 2, 128))**2
+        local[q.stop:] = 0
     y, stats = run(hop, np.column_stack((render, echo + noise + local)), "adaptive")
     assert not stats[:4].any() and not stats[11], stats
     # Weak local speech can create several competing peaks too.
     # Keep the early windows audible when the render isn't periodic.
     windows = [q]
-    if width in (9, 17) or seed == 9037:
+    if tapered:
+        tail = slice(q.stop, q.stop + 1600)
+        loss = 20 * np.log10(np.linalg.norm(echo[tail]) / max(np.linalg.norm(y[tail]), 1.e-10))
+        assert loss > 30, (hop, seed, tail, loss)
+    elif width in (9, 17) or seed == 9037:
         windows.append(slice(start, start + 1600))
     if seed == 9037 and hop == 256:
         windows.append(slice(start, start + 800))
@@ -491,7 +501,8 @@ def check_handoff(hop, seed, width=25):
         # full weight leaves more error than speech after the attack.
         settled = slice(start + 1600, q.stop)
         assert np.linalg.norm(y[settled] - local[settled]) < np.linalg.norm(local[settled]), (hop, seed)
-    print(f"adaptive, {hop} frames passed sustained speech during recovery at seed {seed}, width {width}.")
+    kind = "tapered" if tapered else "sustained"
+    print(f"adaptive, {hop} frames passed {kind} speech during recovery at seed {seed}, width {width}.")
 
 
 def check_voiced(hop):
@@ -860,6 +871,10 @@ if __name__ == "__main__":
         check_handoff(size, 9039)
         check_handoff(size, 9040)
         check_handoff(size, 9041, 9)
+        if size == 128:
+            check_handoff(size, 69231, 9, tapered=True)
+        else:
+            check_handoff(size, 69233, 17, tapered=True)
         if size == 256:
             check_handoff(size, 9036)
             check_handoff(size, 9036, 17)
